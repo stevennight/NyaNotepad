@@ -1,6 +1,7 @@
 use crate::icons;
 use crate::state::{
     AppState, DiffPayload, DiffViewState, Message, PendingModal, SidebarMode, TabViewMode,
+    editor_scroll_id,
 };
 use crate::theme::{self, Palette};
 use iced::highlighter;
@@ -1400,17 +1401,14 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
             .into();
     };
 
-    // Exact integer pixel line-height shared by BOTH text_editor and line-number gutter.
+    // Exact integer pixel line-height shared by BOTH text_editor and single-text gutter.
     let font_size = state.config.font_size;
-    let line_h_px = (font_size * 1.35).round();
+    let line_h_px = (font_size * 1.4).round();
     let abs_line_height = text::LineHeight::Absolute(Pixels(line_h_px));
     let editor_pad: f32 = 12.0;
 
     match &tab.mode {
-        TabViewMode::Normal {
-            content,
-            scroll_top_line,
-        } => {
+        TabViewMode::Normal { content } => {
             let hl_theme = match state.config.theme {
                 ThemePreference::Dark => highlighter::Theme::Base16Ocean,
                 ThemePreference::Light => highlighter::Theme::InspiredGitHub,
@@ -1418,22 +1416,6 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
             let ext = tab.syntax_extension();
             let use_hl = is_code_syntax_ext(ext);
             let line_count = content.line_count().max(1);
-            let active_line_1based = content.cursor().position.line + 1;
-            let first_line =
-                (scroll_top_line.floor().max(0.0) as usize).min(line_count.saturating_sub(1));
-            let last_line = (first_line + 80).min(line_count);
-
-            let gutter = build_line_gutter(
-                (first_line + 1) as u64,
-                (last_line - first_line) as u64,
-                active_line_1based as u64,
-                font_size,
-                line_h_px,
-                abs_line_height,
-                editor_pad,
-                56.0,
-                p,
-            );
 
             let max_display_cols = if state.config.word_wrap {
                 0
@@ -1457,7 +1439,9 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
                 text::Wrapping::None
             };
 
-            let editor_widget: Element<'_, Message> = if need_hscroll {
+            // CRITICAL: `height(Length::Shrink)` lets the single outer vertical `scrollable`
+            // own vertical scrolling for BOTH gutter and text_editor in 100% pixel lockstep!
+            let editor_pane: Element<'_, Message> = if need_hscroll {
                 let char_px = font_size * 0.64;
                 let content_width = ((max_display_cols as f32) * char_px + 160.0).max(1200.0);
                 let inner: Element<'_, Message> = if use_hl {
@@ -1470,7 +1454,8 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
                         .size(font_size)
                         .padding(editor_pad)
                         .width(content_width)
-                        .height(Fill)
+                        .height(Length::Shrink)
+                        .min_height(560.0)
                         .into()
                 } else {
                     text_editor(content)
@@ -1481,7 +1466,8 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
                         .size(font_size)
                         .padding(editor_pad)
                         .width(content_width)
-                        .height(Fill)
+                        .height(Length::Shrink)
+                        .min_height(560.0)
                         .into()
                 };
                 scrollable(inner)
@@ -1490,7 +1476,6 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
                         scrollable::Scrollbar::new(),
                     ))
                     .width(Fill)
-                    .height(Fill)
                     .into()
             } else if use_hl {
                 text_editor(content)
@@ -1501,7 +1486,8 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
                     .wrapping(wrapping)
                     .size(font_size)
                     .padding(editor_pad)
-                    .height(Fill)
+                    .height(Length::Shrink)
+                    .min_height(560.0)
                     .into()
             } else {
                 text_editor(content)
@@ -1511,12 +1497,35 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
                     .wrapping(wrapping)
                     .size(font_size)
                     .padding(editor_pad)
-                    .height(Fill)
+                    .height(Length::Shrink)
+                    .min_height(560.0)
                     .into()
             };
 
-            row![gutter, v_divider(p), editor_widget]
-                .spacing(0)
+            let content_row: Element<'_, Message> = if state.config.word_wrap {
+                editor_pane
+            } else {
+                let gutter = build_unified_gutter(
+                    1,
+                    line_count,
+                    font_size,
+                    abs_line_height,
+                    editor_pad,
+                    56.0,
+                    p,
+                );
+                row![gutter, v_divider(p), editor_pane]
+                    .spacing(0)
+                    .width(Fill)
+                    .into()
+            };
+
+            scrollable(content_row)
+                .id(editor_scroll_id())
+                .style(theme::custom_scrollable(p))
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new(),
+                ))
                 .width(Fill)
                 .height(Fill)
                 .into()
@@ -1525,27 +1534,10 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
             content,
             approx_start_line,
             scroll_ratio,
-            scroll_top_line,
             ..
         } => {
             let line_count = content.line_count().max(1);
-            let active_rel = content.cursor().position.line;
-            let first_rel =
-                (scroll_top_line.floor().max(0.0) as usize).min(line_count.saturating_sub(1));
-            let last_rel = (first_rel + 80).min(line_count);
             let start_ln = (*approx_start_line).max(1);
-
-            let gutter = build_line_gutter(
-                start_ln + first_rel as u64,
-                (last_rel - first_rel) as u64,
-                start_ln + active_rel as u64,
-                font_size,
-                line_h_px,
-                abs_line_height,
-                editor_pad,
-                84.0,
-                p,
-            );
 
             let max_display_cols = if state.config.word_wrap {
                 0
@@ -1569,7 +1561,7 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
                 text::Wrapping::None
             };
 
-            let editor_widget: Element<'_, Message> = if need_hscroll {
+            let editor_pane: Element<'_, Message> = if need_hscroll {
                 let char_px = font_size * 0.64;
                 let content_width = ((max_display_cols as f32) * char_px + 160.0).max(1200.0);
                 let editor = text_editor(content)
@@ -1580,7 +1572,8 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
                     .size(font_size)
                     .padding(editor_pad)
                     .width(content_width)
-                    .height(Fill);
+                    .height(Length::Shrink)
+                    .min_height(560.0);
 
                 scrollable(editor)
                     .style(theme::custom_scrollable(p))
@@ -1588,7 +1581,6 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
                         scrollable::Scrollbar::new(),
                     ))
                     .width(Fill)
-                    .height(Fill)
                     .into()
             } else {
                 text_editor(content)
@@ -1598,11 +1590,40 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
                     .wrapping(wrapping)
                     .size(font_size)
                     .padding(editor_pad)
-                    .height(Fill)
+                    .height(Length::Shrink)
+                    .min_height(560.0)
                     .into()
             };
 
-            // Right-edge sleek vertical scrollbar (inverted so top = 0% start, bottom = 100% end)
+            let content_row: Element<'_, Message> = if state.config.word_wrap {
+                editor_pane
+            } else {
+                let gutter = build_unified_gutter(
+                    start_ln,
+                    line_count,
+                    font_size,
+                    abs_line_height,
+                    editor_pad,
+                    82.0,
+                    p,
+                );
+                row![gutter, v_divider(p), editor_pane]
+                    .spacing(0)
+                    .width(Fill)
+                    .into()
+            };
+
+            let main_scroller = scrollable(content_row)
+                .id(editor_scroll_id())
+                .style(theme::custom_scrollable(p))
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new(),
+                ))
+                .on_scroll(|vp| Message::LargeViewportScrolled(vp.relative_offset().y))
+                .width(Fill)
+                .height(Fill);
+
+            // Right-edge sleek global file-position bar (top = 0% start, bottom = 100% end)
             let v_bar = container(
                 vertical_slider(0.0..=1.0, 1.0 - *scroll_ratio, |v| {
                     Message::LargeScrollChanged(1.0 - v)
@@ -1616,7 +1637,7 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
             .width(Length::Fixed(14.0))
             .height(Fill);
 
-            row![gutter, v_divider(p), editor_widget, v_divider(p), v_bar]
+            row![main_scroller, v_divider(p), v_bar]
                 .spacing(0)
                 .width(Fill)
                 .height(Fill)
@@ -1625,52 +1646,43 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_line_gutter<'a>(
-    first_line_num: u64,
-    visible_count: u64,
-    active_line_num: u64,
+/// Single `text` widget gutter rendered by the exact same `cosmic-text` engine and
+/// `LineHeight::Absolute` as `text_editor`, scrolling inside the same outer `scrollable`.
+fn build_unified_gutter<'a>(
+    start_line_num: u64,
+    line_count: usize,
     font_size: f32,
-    line_h_px: f32,
     abs_line_height: text::LineHeight,
-    top_pad: f32,
+    pad: f32,
     width: f32,
     p: Palette,
 ) -> Element<'a, Message> {
-    let mut gutter_col = column![].spacing(0).width(Fill);
-    for i in 0..visible_count {
-        let num = first_line_num + i;
-        let color = if num == active_line_num {
-            p.accent
-        } else {
-            p.text_muted
-        };
-        gutter_col = gutter_col.push(
-            container(
-                text(num.to_string())
-                    .line_height(abs_line_height)
-                    .wrapping(text::Wrapping::None)
-                    .size(font_size)
-                    .color(color),
-            )
-            .width(Fill)
-            .height(Length::Fixed(line_h_px))
-            .align_x(Alignment::End),
-        );
+    let mut buf = String::with_capacity(line_count * 6);
+    for i in 0..line_count {
+        if i > 0 {
+            buf.push('\n');
+        }
+        buf.push_str(&(start_line_num + i as u64).to_string());
     }
 
-    container(gutter_col)
-        .style(theme::flat_surface(p.gutter_bg))
-        .padding(iced::Padding {
-            top: top_pad,
-            right: 10.0,
-            bottom: 0.0,
-            left: 6.0,
-        })
-        .width(Length::Fixed(width))
-        .height(Fill)
-        .clip(true)
-        .into()
+    container(
+        text(buf)
+            .line_height(abs_line_height)
+            .wrapping(text::Wrapping::None)
+            .size(font_size)
+            .align_x(Alignment::End)
+            .width(Fill)
+            .color(p.text_muted),
+    )
+    .style(theme::flat_surface(p.gutter_bg))
+    .padding(iced::Padding {
+        top: pad,
+        right: 10.0,
+        bottom: pad,
+        left: 6.0,
+    })
+    .width(Length::Fixed(width))
+    .into()
 }
 
 fn status_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
