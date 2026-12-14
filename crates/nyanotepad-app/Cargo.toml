@@ -1,0 +1,15 @@
+[package]
+name = "nyanotepad-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NyaNotepad native desktop GUI built with Iced 0.14"
+
+[[bin]]
+name = "nyanotepad"
+path = "src/main.rs"
+
+[dependencies]
+iced.workspace = true
+nyanotepad-core = { path = "../nyanotepad-core" }
+rfd.workspace = true

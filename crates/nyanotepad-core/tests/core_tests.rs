@@ -1,0 +1,470 @@
+use nyanotepad_core::buffer::{DocumentBuffer, EditOp};
+use nyanotepad_core::encoding::{LineEnding, TextEncoding};
+use nyanotepad_core::error::CoreError;
+use nyanotepad_core::paths::DataPaths;
+use nyanotepad_core::recovery::{WalWriter, replay_wal};
+use nyanotepad_core::source::PagedFileSource;
+use nyanotepad_core::Document;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::sync::Arc;
+use tempfile::tempdir;
+
+#[test]
+fn piece_table_insert_delete_and_cross_piece_crlf_line_count() {
+    let mut buf = DocumentBuffer::from_bytes(b"hello\r\nworld\r\n".to_vec());
+    assert_eq!(buf.exact_line_count(), Some(3));
+
+    // Split right between `\r` (index 5) and `\n` (index 6), then insert and undo
+    buf.insert_bytes(6, b"X").unwrap();
+    // Now "hello\rX\nworld\r\n" -> CR + LF are separated, so 4 lines!
+    assert_eq!(buf.exact_line_count(), Some(4));
+    assert_eq!(
+        buf.read_range(0, buf.total_bytes() as usize).unwrap(),
+        b"hello\rX\nworld\r\n"
+    );
+
+    // Delete the 'X' -> `\r` at end of left piece meets `\n` at start of right piece!
+    buf.delete_range(6, 1).unwrap();
+    assert_eq!(
+        buf.read_range(0, buf.total_bytes() as usize).unwrap(),
+        b"hello\r\nworld\r\n"
+    );
+    // Cross-piece CRLF deduplication must count this as 3 lines, NOT 4!
+    assert_eq!(buf.exact_line_count(), Some(3));
+}
+
+#[test]
+fn undo_after_atomic_save_preserves_deleted_original_bytes() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("sample.txt");
+    std::fs::write(&file_path, b"line1\nORIGINAL_SECRET\nline3\n").unwrap();
+
+    let mut doc = Document::open(&file_path).unwrap();
+    // Delete "ORIGINAL_SECRET" (offset 6, len 15) and insert "REPLACED"
+    doc.buffer_mut().delete_range(6, 15).unwrap();
+    doc.buffer_mut().insert_bytes(6, b"REPLACED").unwrap();
+    doc.save().unwrap();
+
+    assert_eq!(
+        std::fs::read(&file_path).unwrap(),
+        b"line1\nREPLACED\nline3\n"
+    );
+
+    // Now undo BOTH operations even though the original file on disk was replaced!
+    assert!(doc.buffer_mut().undo().unwrap());
+    assert!(doc.buffer_mut().undo().unwrap());
+    let restored = doc
+        .buffer()
+        .read_range(0, doc.total_bytes() as usize)
+        .unwrap();
+    assert_eq!(restored, b"line1\nORIGINAL_SECRET\nline3\n");
+}
+
+#[test]
+fn invalid_utf8_untouched_bytes_survive_edit_and_save_losslessly() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("mixed_invalid.txt");
+    let raw: Vec<u8> = b"prefix ".iter().copied().chain([0xFF, 0xFE, 0x80]).chain(b" suffix\n".iter().copied()).collect();
+    std::fs::write(&file_path, &raw).unwrap();
+
+    let mut doc = Document::open(&file_path).unwrap();
+    // Display decodes invalid bytes as `<0xXX>` without mutating underlying bytes
+    let lines = doc.read_viewport_lines(0, 5, 1024).unwrap();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("<0xFF>"));
+
+    // Edit at the very end, leaving the invalid bytes untouched
+    let end = doc.total_bytes();
+    doc.buffer_mut().insert_bytes(end, b"appended\n").unwrap();
+    doc.save().unwrap();
+
+    let saved = std::fs::read(&file_path).unwrap();
+    let mut expected = raw;
+    expected.extend_from_slice(b"appended\n");
+    assert_eq!(saved, expected);
+}
+
+#[test]
+fn gbk_encoding_and_unmappable_character_guard() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("gbk.txt");
+    let (gbk_bytes, _, _) = encoding_rs::GBK.encode("你好世界，大文件测试\r\n第二行\r\n");
+    std::fs::write(&file_path, gbk_bytes.as_ref()).unwrap();
+
+    let mut doc = Document::open(&file_path).unwrap();
+    assert!(matches!(
+        doc.encoding(),
+        TextEncoding::Gbk | TextEncoding::Gb18030
+    ));
+    assert_eq!(doc.line_ending(), LineEnding::CrLf);
+
+    let lines = doc.read_viewport_lines(0, 5, 1024).unwrap();
+    assert_eq!(lines[0], "你好世界，大文件测试");
+    assert_eq!(lines[1], "第二行");
+
+    // Inserting GBK-representable Chinese succeeds
+    doc.insert_str(0, "前缀：").unwrap();
+
+    // Inserting an Emoji into GBK must NOT silently turn into `?`
+    let gbk_only = TextEncoding::Gbk;
+    let err = gbk_only.encode_checked("火箭🚀").unwrap_err();
+    assert!(matches!(err, CoreError::UnmappableCharacters { .. }));
+}
+
+#[test]
+fn wal_replay_and_power_loss_truncated_tail_tolerance() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("doc.txt");
+    let wal_path = dir.path().join("doc.wal");
+    std::fs::write(&file_path, b"abcdef\n").unwrap();
+
+    let src = Arc::new(PagedFileSource::open(&file_path).unwrap());
+    let mut wal = WalWriter::create(&wal_path, [1u8; 16], Some(src.fingerprint())).unwrap();
+
+    wal.append_edit(&EditOp::Insert {
+        offset: 3,
+        bytes: b"123".to_vec(),
+    })
+    .unwrap();
+    wal.append_edit(&EditOp::Delete {
+        offset: 0,
+        deleted_bytes: b"a".to_vec(),
+    })
+    .unwrap();
+    wal.sync().unwrap();
+    drop(wal);
+
+    // Simulate power loss: append half of a corrupt garbage frame at the tail
+    let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+    f.write_all(&[99, 0, 0, 0, 1, 2, 3, 4]).unwrap();
+    drop(f);
+
+    // Reopen and replay WAL
+    let src2 = Arc::new(PagedFileSource::open(&file_path).unwrap());
+    let mut buf = DocumentBuffer::from_paged_source(src2.clone()).unwrap();
+    let report = replay_wal(&wal_path, &mut buf, Some(src2.fingerprint())).unwrap();
+
+    assert_eq!(report.frames_applied, 2);
+    assert!(report.truncated_tail_ignored);
+    assert_eq!(report.fingerprint_matched, Some(true));
+    assert_eq!(
+        buf.read_range(0, buf.total_bytes() as usize).unwrap(),
+        b"bc123def\n"
+    );
+}
+
+#[test]
+fn external_modification_detected_via_sample_fingerprint() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("watched.log");
+    std::fs::write(&file_path, b"initial content\n").unwrap();
+
+    let src = PagedFileSource::open(&file_path).unwrap();
+    assert!(!src.has_changed_on_disk().unwrap());
+
+    std::fs::write(&file_path, b"externally modified content!\n").unwrap();
+    assert!(src.has_changed_on_disk().unwrap());
+}
+
+#[test]
+fn portable_mode_and_cli_data_paths_resolution() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("portable.flag"), b"").unwrap();
+
+    let portable = DataPaths::resolve(None, Some(dir.path()));
+    assert!(portable.is_portable);
+    assert_eq!(portable.root, dir.path().join("data"));
+
+    let custom = dir.path().join("d_drive_data");
+    let overridden = DataPaths::resolve(Some(&custom), Some(dir.path()));
+    assert!(!overridden.is_portable);
+    assert_eq!(overridden.root, custom);
+}
+
+#[test]
+fn session_snapshot_and_draft_roundtrip() {
+    use nyanotepad_core::session::{
+        AppConfig, SESSION_FORMAT_VERSION, SessionSnapshot, SessionTabRecord, ThemePreference,
+        read_draft_file, write_draft_file,
+    };
+
+    let dir = tempdir().unwrap();
+    let paths = DataPaths::resolve(Some(dir.path()), None);
+
+    let mut cfg = AppConfig::default();
+    cfg.theme = ThemePreference::Light;
+    cfg.show_compact_toolbar = true;
+    cfg.save(&paths).unwrap();
+    let loaded_cfg = AppConfig::load(&paths);
+    assert_eq!(loaded_cfg.theme, ThemePreference::Light);
+    assert!(loaded_cfg.show_compact_toolbar);
+
+    write_draft_file(&paths, "tab_1.draft", "未命名草稿内容".as_bytes()).unwrap();
+    let snap = SessionSnapshot {
+        format_version: SESSION_FORMAT_VERSION,
+        active_tab: 0,
+        tabs: vec![SessionTabRecord {
+            id: "tab_1".into(),
+            title: "未命名 1".into(),
+            file_path: None,
+            encoding: TextEncoding::Utf8,
+            line_ending: LineEnding::Lf,
+            dirty: true,
+            scroll_ratio: 0.0,
+            draft_file: Some("tab_1.draft".into()),
+        }],
+    };
+    snap.save(&paths).unwrap();
+
+    let restored = SessionSnapshot::load(&paths).unwrap();
+    assert_eq!(restored.tabs.len(), 1);
+    assert_eq!(restored.tabs[0].title, "未命名 1");
+    let draft = read_draft_file(&paths, "tab_1.draft").unwrap();
+    assert_eq!(String::from_utf8(draft).unwrap(), "未命名草稿内容");
+}
+
+#[test]
+fn editor_sync_preserves_utf8_bom_and_crlf() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("bom_crlf.txt");
+    let mut doc = Document::new_untitled();
+    doc.set_encoding(TextEncoding::Utf8Bom);
+    doc.set_line_ending(LineEnding::CrLf);
+    doc.replace_all_from_editor_text("第一行\n第二行").unwrap();
+    doc.save_as(&path).unwrap();
+
+    let saved = std::fs::read(&path).unwrap();
+    assert!(saved.starts_with(&[0xEF, 0xBB, 0xBF]));
+    assert_eq!(&saved[3..], "第一行\r\n第二行".as_bytes());
+}
+
+#[test]
+fn streaming_search_regex_whole_word_and_replace() {
+    use nyanotepad_core::search::{SearchOptions, replace_all_in_str, search_document};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("search.log");
+    std::fs::write(
+        &path,
+        "INFO hello world\nWARN hello_world\nERROR 你好世界 HELLO 123\n",
+    )
+    .unwrap();
+    let doc = Document::open(&path).unwrap();
+
+    // Case-insensitive whole-word "hello" matches "hello" and "HELLO", NOT "hello_world"
+    let report = search_document(
+        &doc,
+        &SearchOptions {
+            query: "hello".into(),
+            case_sensitive: false,
+            use_regex: false,
+            whole_word: true,
+            max_results: 100,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.matches.len(), 2);
+    assert!(!report.truncated);
+
+    // Regex + CJK match
+    let cjk_report = search_document(
+        &doc,
+        &SearchOptions {
+            query: r"你好.*?\d+".into(),
+            case_sensitive: true,
+            use_regex: true,
+            whole_word: false,
+            max_results: 100,
+        },
+    )
+    .unwrap();
+    assert_eq!(cjk_report.matches.len(), 1);
+
+    // Replace all
+    let (out, count) = replace_all_in_str(
+        "foo bar FOO",
+        &SearchOptions {
+            query: "foo".into(),
+            case_sensitive: false,
+            use_regex: false,
+            whole_word: true,
+            max_results: 100,
+        },
+        "baz",
+    )
+    .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(out, "baz bar baz");
+}
+
+#[test]
+fn directory_search_skips_binary_and_git() {
+    use nyanotepad_core::search::{SearchOptions, search_directory};
+
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/config"), "needle in git\n").unwrap();
+    std::fs::write(dir.path().join("bin.dat"), b"\x00\x01needle\x00").unwrap();
+    std::fs::write(dir.path().join("a.txt"), "line1\nfind needle here\n").unwrap();
+
+    let report = search_directory(
+        dir.path(),
+        &SearchOptions {
+            query: "needle".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.files_scanned, 1);
+    assert_eq!(report.hits.len(), 1);
+    assert_eq!(report.hits[0].line_number, 2);
+}
+
+#[test]
+fn text_tools_sort_dedup_and_json_format() {
+    use nyanotepad_core::text_tools::{TextTransform, apply_transform};
+
+    let sorted = apply_transform("b\na\nc", TextTransform::SortLinesAsc).unwrap();
+    assert_eq!(sorted, "a\nb\nc");
+
+    let dedup = apply_transform("x\ny\nx\nz\ny", TextTransform::DeduplicateLines).unwrap();
+    assert_eq!(dedup, "x\ny\nz");
+
+    let pretty = apply_transform(r#"{"a":1,"b":[2,3]}"#, TextTransform::FormatJsonPretty).unwrap();
+    assert!(pretty.contains("\n  \"a\": 1"));
+}
+
+#[test]
+fn line_diff_and_chunked_large_file_diff() {
+    use nyanotepad_core::diff::{ChunkDiffKind, diff_large_files_chunked, diff_lines};
+
+    let rep = diff_lines("a\nb\nc\nd\ne\n", "a\nb\nC_MOD\nd\ne\nf\n", true, 1);
+    assert_eq!(rep.removed_count, 1);
+    assert_eq!(rep.added_count, 2);
+    assert!(!rep.truncated);
+
+    // Chunked BLAKE3 diff over two 256 KiB files differing only in chunk 2
+    let dir = tempdir().unwrap();
+    let p1 = dir.path().join("left.bin");
+    let p2 = dir.path().join("right.bin");
+    let mut data1 = vec![b'A'; 256 * 1024];
+    let mut data2 = data1.clone();
+    data1[140_000] = b'X';
+    data2[140_000] = b'Y';
+    std::fs::write(&p1, &data1).unwrap();
+    std::fs::write(&p2, &data2).unwrap();
+
+    let s1 = PagedFileSource::open(&p1).unwrap();
+    let s2 = PagedFileSource::open(&p2).unwrap();
+    let large = diff_large_files_chunked(&s1, &s2).unwrap();
+    assert_eq!(large.total_chunks, 4);
+    assert_eq!(large.identical_chunks, 3);
+    assert_eq!(large.changed_ranges.len(), 1);
+    assert_eq!(large.changed_ranges[0].kind, ChunkDiffKind::Modified);
+}
+
+#[test]
+fn checkpoints_create_restore_and_prune_protecting_manual() {
+    use nyanotepad_core::checkpoint::{
+        create_checkpoint, document_key, list_checkpoints, load_checkpoint_bytes,
+        prune_checkpoints_with_limits,
+    };
+
+    let dir = tempdir().unwrap();
+    let paths = DataPaths::resolve(Some(dir.path()), None);
+    let key = document_key(None, "tab_demo");
+
+    let manual = create_checkpoint(&paths, &key, "里程碑手动存档", true, b"v0 manual").unwrap();
+    for i in 1..=5 {
+        create_checkpoint(
+            &paths,
+            &key,
+            format!("自动保存 #{i}"),
+            false,
+            format!("auto content {i}").as_bytes(),
+        )
+        .unwrap();
+    }
+
+    // Prune auto checkpoints down to 2 -> manual checkpoint MUST remain protected!
+    let removed = prune_checkpoints_with_limits(&paths, &key, 2, 30).unwrap();
+    assert_eq!(removed, 3);
+    let remaining = list_checkpoints(&paths, &key);
+    assert_eq!(remaining.len(), 3);
+    assert!(remaining.iter().any(|e| e.is_manual && e.id == manual.id));
+
+    let restored = load_checkpoint_bytes(&paths, &key, &manual).unwrap();
+    assert_eq!(restored, b"v0 manual");
+}
+
+#[test]
+fn markdown_outline_skips_fenced_code_blocks() {
+    use nyanotepad_core::markdown::extract_markdown_outline;
+
+    let md = "# Title\n\n```rust\n# Not a heading\n## Also code\n```\n\n## Section 1\n### Sub 1.1\n";
+    let outline = extract_markdown_outline(md);
+    assert_eq!(outline.len(), 3);
+    assert_eq!(outline[0].level, 1);
+    assert_eq!(outline[0].title, "Title");
+    assert_eq!(outline[0].line_number, 1);
+    assert_eq!(outline[1].level, 2);
+    assert_eq!(outline[1].title, "Section 1");
+    assert_eq!(outline[1].line_number, 8);
+    assert_eq!(outline[2].level, 3);
+    assert_eq!(outline[2].title, "Sub 1.1");
+}
+
+#[test]
+fn goto_line_and_search_report_exact_line_numbers() {
+    use nyanotepad_core::search::{SearchOptions, search_document};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("lines.txt");
+    std::fs::write(&path, "alpha\nbeta\ngamma target\ndelta\ntarget end\n").unwrap();
+    let mut doc = Document::open(&path).unwrap();
+
+    assert_eq!(doc.byte_offset_of_line(1).unwrap(), 0);
+    assert_eq!(doc.byte_offset_of_line(2).unwrap(), 6);
+    assert_eq!(doc.byte_offset_of_line(3).unwrap(), 11);
+
+    let report = search_document(
+        &doc,
+        &SearchOptions {
+            query: "target".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.matches.len(), 2);
+    assert_eq!(report.matches[0].line_number, 3);
+    assert_eq!(report.matches[1].line_number, 5);
+}
+
+#[test]
+fn editable_sliding_window_commits_without_touching_surrounding_bytes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("window.log");
+    let mut initial = String::new();
+    for i in 1..=500 {
+        initial.push_str(&format!("line-{i:04}: original payload\n"));
+    }
+    std::fs::write(&path, initial.as_bytes()).unwrap();
+
+    let mut doc = Document::open(&path).unwrap();
+    let win = doc.read_editable_window(5000, 1024).unwrap();
+    assert!(win.start_byte > 0);
+    assert!(win.byte_len > 0);
+
+    let edited = win.text_lf.replace("original payload", "EDITED_WINDOW");
+    let new_len = doc
+        .commit_editable_window(win.start_byte, win.byte_len, &edited)
+        .unwrap();
+    assert!(new_len > 0);
+    doc.save().unwrap();
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with("line-0001: original payload\n"));
+    assert!(saved.contains("EDITED_WINDOW"));
+    assert!(saved.ends_with("line-0500: original payload\n"));
+}

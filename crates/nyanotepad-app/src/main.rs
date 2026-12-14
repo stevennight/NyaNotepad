@@ -1,0 +1,104 @@
+mod state;
+mod theme;
+mod ui;
+
+use iced::keyboard::{self, Key, Modifiers};
+use iced::{Event, Subscription, Task, Theme, event, time, window};
+use state::{AppState, Message};
+use std::time::Duration;
+
+fn main() -> iced::Result {
+    iced::application(AppState::boot, AppState::update, ui::view)
+        .title(AppState::window_title)
+        .theme(AppState::theme)
+        .subscription(subscription)
+        .exit_on_close_request(false)
+        .run()
+}
+
+fn subscription(state: &AppState) -> Subscription<Message> {
+    // IMPORTANT: Never use unfiltered `event::listen()` — always filter out `RedrawRequested`!
+    let events = event::listen_with(filter_event);
+    if state.any_tail_active() {
+        Subscription::batch([
+            events,
+            time::every(Duration::from_millis(800)).map(|_| Message::TailTick),
+        ])
+    } else {
+        events
+    }
+}
+
+fn filter_event(ev: Event, _status: event::Status, win_id: window::Id) -> Option<Message> {
+    match ev {
+        Event::Window(window::Event::CloseRequested) => Some(Message::AppCloseRequested(win_id)),
+        Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
+        Event::Window(window::Event::FileHovered(path)) => Some(Message::FileHovered(path)),
+        Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft),
+        Event::Window(window::Event::FileDropped(path)) => Some(Message::OpenPath(path)),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key, modifiers, ..
+        }) => map_shortcut(&key, modifiers),
+        _ => None,
+    }
+}
+
+fn map_shortcut(key: &Key, modifiers: Modifiers) -> Option<Message> {
+    let cmd = modifiers.command();
+    match key {
+        Key::Named(keyboard::key::Named::Escape) => Some(Message::DismissOverlays),
+        Key::Named(keyboard::key::Named::PageDown) if !cmd => Some(Message::LargePageStep(32768)),
+        Key::Named(keyboard::key::Named::PageUp) if !cmd => Some(Message::LargePageStep(-32768)),
+        Key::Character(c) if cmd => {
+            let lower = c.to_ascii_lowercase();
+            if modifiers.shift() {
+                match lower.as_str() {
+                    "p" => Some(Message::ToggleCommandPalette),
+                    "s" => Some(Message::SaveAsActive),
+                    "f" => Some(Message::OpenFolderSearch),
+                    _ => None,
+                }
+            } else {
+                match lower.as_str() {
+                    "n" => Some(Message::NewTab),
+                    "o" => Some(Message::OpenFileDialog),
+                    "s" => Some(Message::SaveActive),
+                    "w" => Some(Message::RequestCloseActiveTab),
+                    "f" => Some(Message::OpenFindBar(false)),
+                    "h" => Some(Message::OpenFindBar(true)),
+                    "g" => Some(Message::OpenGotoLine),
+                    "b" => Some(Message::ToggleSidebar),
+                    "d" => Some(Message::CompareActiveWithDisk),
+                    "\\" => Some(Message::ToggleSplitView),
+                    "," => Some(Message::ToggleSettings),
+                    "=" | "+" => Some(Message::AdjustFontSize(1.0)),
+                    "-" => Some(Message::AdjustFontSize(-1.0)),
+                    _ => None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+impl AppState {
+    pub fn theme(&self) -> Theme {
+        match self.config.theme {
+            nyanotepad_core::session::ThemePreference::Dark => Theme::Dark,
+            nyanotepad_core::session::ThemePreference::Light => Theme::Light,
+        }
+    }
+
+    pub fn window_title(&self) -> String {
+        if let Some(tab) = self.active_tab() {
+            let dirty = if tab.dirty { "● " } else { "" };
+            format!("{dirty}{} — NyaNotepad", tab.title)
+        } else {
+            "NyaNotepad".to_string()
+        }
+    }
+
+    pub fn boot() -> (Self, Task<Message>) {
+        (Self::new_and_restore(), Task::none())
+    }
+}
