@@ -2035,12 +2035,21 @@ impl AppState {
                 return self.update(next);
             }
             Message::DismissOverlays => {
-                self.show_command_palette = false;
-                self.show_settings = false;
-                self.show_goto_line = false;
-                self.show_find_bar = false;
-                self.diff_view = None;
-                self.pending_modal = None;
+                // Close topmost overlay first (VS Code / Zed Esc layering)
+                if self.pending_modal.is_some() {
+                    self.pending_modal = None;
+                } else if self.show_command_palette {
+                    self.show_command_palette = false;
+                } else if self.show_settings {
+                    self.show_settings = false;
+                } else if self.show_goto_line {
+                    self.show_goto_line = false;
+                } else if self.diff_view.is_some() {
+                    self.diff_view = None;
+                } else if self.show_find_bar {
+                    self.show_find_bar = false;
+                    self.find_matches.clear();
+                }
             }
             Message::AppCloseRequested(win_id) => {
                 let any_dirty = self.tabs.iter().any(|t| t.dirty);

@@ -19,7 +19,11 @@ fn main() -> iced::Result {
 
 fn subscription(state: &AppState) -> Subscription<Message> {
     // IMPORTANT: Never use unfiltered `event::listen()` — always filter out `RedrawRequested`!
-    let events = event::listen_with(filter_event);
+    let events = if state.show_command_palette {
+        event::listen_with(filter_event_with_palette)
+    } else {
+        event::listen_with(filter_event)
+    };
     if state.any_tail_active() {
         Subscription::batch([
             events,
@@ -39,20 +43,44 @@ fn filter_event(ev: Event, _status: event::Status, win_id: window::Id) -> Option
         Event::Window(window::Event::FileDropped(path)) => Some(Message::OpenPath(path)),
         Event::Keyboard(keyboard::Event::KeyPressed {
             key, modifiers, ..
-        }) => map_shortcut(&key, modifiers),
+        }) => map_shortcut(&key, modifiers, false),
         _ => None,
     }
 }
 
-fn map_shortcut(key: &Key, modifiers: Modifiers) -> Option<Message> {
+fn filter_event_with_palette(
+    ev: Event,
+    _status: event::Status,
+    win_id: window::Id,
+) -> Option<Message> {
+    match ev {
+        Event::Window(window::Event::CloseRequested) => Some(Message::AppCloseRequested(win_id)),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key, modifiers, ..
+        }) => map_shortcut(&key, modifiers, true),
+        _ => None,
+    }
+}
+
+fn map_shortcut(key: &Key, modifiers: Modifiers, palette_open: bool) -> Option<Message> {
     let cmd = modifiers.command();
     match key {
         Key::Named(keyboard::key::Named::Escape) => Some(Message::DismissOverlays),
-        Key::Named(keyboard::key::Named::ArrowDown) if !cmd => Some(Message::CommandPaletteMove(1)),
-        Key::Named(keyboard::key::Named::ArrowUp) if !cmd => Some(Message::CommandPaletteMove(-1)),
-        Key::Named(keyboard::key::Named::Enter) if !cmd => Some(Message::CommandPaletteExecuteSelected),
-        Key::Named(keyboard::key::Named::PageDown) if !cmd => Some(Message::LargePageStep(32768)),
-        Key::Named(keyboard::key::Named::PageUp) if !cmd => Some(Message::LargePageStep(-32768)),
+        Key::Named(keyboard::key::Named::ArrowDown) if palette_open && !cmd => {
+            Some(Message::CommandPaletteMove(1))
+        }
+        Key::Named(keyboard::key::Named::ArrowUp) if palette_open && !cmd => {
+            Some(Message::CommandPaletteMove(-1))
+        }
+        Key::Named(keyboard::key::Named::Enter) if palette_open && !cmd => {
+            Some(Message::CommandPaletteExecuteSelected)
+        }
+        Key::Named(keyboard::key::Named::PageDown) if !cmd && !palette_open => {
+            Some(Message::LargePageStep(32768))
+        }
+        Key::Named(keyboard::key::Named::PageUp) if !cmd && !palette_open => {
+            Some(Message::LargePageStep(-32768))
+        }
         Key::Character(c) if cmd => {
             let lower = c.to_ascii_lowercase();
             if modifiers.shift() {
