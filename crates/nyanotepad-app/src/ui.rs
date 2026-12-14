@@ -569,7 +569,11 @@ fn sidebar_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
                     .width(Fill)
                     .padding([4, 6])
                     .style(theme::ghost_button(p))
-                    .on_press(Message::OpenFolderHit(hit.path.clone(), hit.byte_offset)),
+                    .on_press(Message::OpenFolderHit(
+                        hit.path.clone(),
+                        hit.byte_offset,
+                        hit.line_number,
+                    )),
                 );
             }
 
@@ -667,7 +671,7 @@ fn sidebar_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
                 for h in &state.markdown_outline {
                     let indent = "  ".repeat(h.level.saturating_sub(1) as usize);
                     list = list.push(
-                        container(
+                        button(
                             row![
                                 text(format!("{indent}H{} {}", h.level, h.title))
                                     .size(12)
@@ -679,8 +683,10 @@ fn sidebar_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
                             ]
                             .align_y(Alignment::Center),
                         )
+                        .style(theme::ghost_button(p))
                         .padding([3, 6])
-                        .width(Fill),
+                        .width(Fill)
+                        .on_press(Message::JumpToLine(h.line_number as u64)),
                     );
                 }
             }
@@ -751,7 +757,7 @@ fn secondary_split_pane(state: &AppState, split_idx: usize, p: Palette) -> Eleme
 
     let body_text = if let Some(tab) = state.tabs.get(split_idx) {
         match &tab.mode {
-            TabViewMode::Normal { content } | TabViewMode::LargeVirtual { content, .. } => {
+            TabViewMode::Normal { content, .. } | TabViewMode::LargeVirtual { content, .. } => {
                 content.text()
             }
         }
@@ -1296,14 +1302,19 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
     };
 
     match &tab.mode {
-        TabViewMode::Normal { content } => {
+        TabViewMode::Normal {
+            content,
+            scroll_top_line,
+        } => {
             let hl_theme = match state.config.theme {
                 ThemePreference::Dark => highlighter::Theme::Base16Ocean,
                 ThemePreference::Light => highlighter::Theme::InspiredGitHub,
             };
             let ext = tab.syntax_extension();
             let line_count = content.line_count().max(1);
-            let gutter_nums: String = (1..=line_count.min(2000))
+            let first_line = (scroll_top_line.floor().max(0.0) as usize).min(line_count.saturating_sub(1));
+            let last_line = (first_line + 120).min(line_count);
+            let gutter_nums: String = ((first_line + 1)..=last_line)
                 .map(|n| format!("{n:>4}"))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -1378,12 +1389,15 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
             content,
             approx_start_line,
             scroll_ratio,
+            scroll_top_line,
             ..
         } => {
-            // 100% real editor UI: left line gutter + directly editable text_editor + right vertical scrollbar!
+            // 100% real editor UI: scroll-synced line gutter + directly editable text_editor + right vertical scrollbar!
             let line_count = content.line_count().max(1);
+            let first_rel = (scroll_top_line.floor().max(0.0) as usize).min(line_count.saturating_sub(1));
+            let last_rel = (first_rel + 120).min(line_count);
             let start_ln = (*approx_start_line).max(1);
-            let gutter_nums: String = (0..line_count.min(2000))
+            let gutter_nums: String = (first_rel..last_rel)
                 .map(|i| format!("{:>7}", start_ln + i as u64))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -1479,7 +1493,7 @@ fn status_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
     };
 
     let cursor_info = match &tab.mode {
-        TabViewMode::Normal { content } => {
+        TabViewMode::Normal { content, .. } => {
             let pos = content.cursor().position;
             format!("Ln {}, Col {} · ", pos.line + 1, pos.column + 1)
         }

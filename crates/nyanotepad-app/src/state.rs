@@ -31,7 +31,10 @@ pub const LARGE_FILE_THRESHOLD: u64 = 4 * 1024 * 1024;
 pub const LARGE_WINDOW_BYTES: usize = 64 * 1024;
 
 pub enum TabViewMode {
-    Normal { content: text_editor::Content },
+    Normal {
+        content: text_editor::Content,
+        scroll_top_line: f32,
+    },
     LargeVirtual {
         content: text_editor::Content,
         window_start_byte: u64,
@@ -39,6 +42,7 @@ pub enum TabViewMode {
         window_dirty: bool,
         approx_start_line: u64,
         scroll_ratio: f64,
+        scroll_top_line: f32,
         last_read_us: u128,
     },
 }
@@ -115,6 +119,7 @@ impl DocumentTab {
                 window_orig_byte_len,
                 window_dirty,
                 approx_start_line,
+                scroll_top_line,
                 last_read_us,
                 ..
             } = &mut self.mode
@@ -124,8 +129,118 @@ impl DocumentTab {
             *window_orig_byte_len = win.byte_len;
             *window_dirty = false;
             *approx_start_line = win.approx_start_line;
+            *scroll_top_line = 0.0;
             *last_read_us = t0.elapsed().as_micros();
         }
+    }
+
+    /// Seamlessly slide the large-file editing window forward (`+1`) or backward (`-1`)
+    /// by half a window (`32 KiB`) with 50% overlap when the user scrolls or arrows past an edge.
+    pub fn slide_large_window(&mut self, forward: bool) -> bool {
+        let total = self.doc.total_bytes();
+        let (cur_start, cur_len) = match &self.mode {
+            TabViewMode::LargeVirtual {
+                window_start_byte,
+                window_orig_byte_len,
+                ..
+            } => (*window_start_byte, *window_orig_byte_len),
+            _ => return false,
+        };
+
+        let half = (LARGE_WINDOW_BYTES / 2) as u64;
+        let next_off = if forward {
+            if cur_start + cur_len >= total {
+                return false;
+            }
+            (cur_start + half).min(total.saturating_sub(1))
+        } else {
+            if cur_start == 0 {
+                return false;
+            }
+            cur_start.saturating_sub(half)
+        };
+
+        let _ = self.commit_large_window_if_dirty();
+        let t0 = Instant::now();
+        let Ok(win) = self.doc.read_editable_window(next_off, LARGE_WINDOW_BYTES) else {
+            return false;
+        };
+
+        if let TabViewMode::LargeVirtual {
+            content,
+            window_start_byte,
+            window_orig_byte_len,
+            window_dirty,
+            approx_start_line,
+            scroll_ratio,
+            scroll_top_line,
+            last_read_us,
+        } = &mut self.mode
+        {
+            let mut new_content = text_editor::Content::with_text(&win.text_lf);
+            let new_lines = new_content.line_count().max(1);
+            // Position inside the overlapping middle so continuous scrolling feels seamless
+            let target_line = if forward {
+                (new_lines / 4).min(new_lines.saturating_sub(1))
+            } else {
+                ((new_lines * 3) / 4).min(new_lines.saturating_sub(1))
+            };
+            if target_line > 0 {
+                new_content.perform(text_editor::Action::Scroll {
+                    lines: target_line as i32,
+                });
+            }
+            *content = new_content;
+            *window_start_byte = win.start_byte;
+            *window_orig_byte_len = win.byte_len;
+            *window_dirty = false;
+            *approx_start_line = win.approx_start_line;
+            *scroll_ratio = if total > 0 {
+                (win.start_byte as f64 / total as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            *scroll_top_line = target_line as f32;
+            *last_read_us = t0.elapsed().as_micros();
+            return true;
+        }
+        false
+    }
+
+    /// Jump cursor and viewport to a 1-based line number in BOTH Normal and LargeVirtual modes.
+    pub fn jump_to_line(&mut self, line_1based: u64) -> Result<(), String> {
+        let target_line = line_1based.max(1);
+        if self.is_large_mode() {
+            let off = self
+                .doc
+                .byte_offset_of_line(target_line)
+                .map_err(|e| e.to_string())?;
+            self.jump_to_byte_offset(off);
+            if let TabViewMode::LargeVirtual {
+                approx_start_line, ..
+            } = &mut self.mode
+            {
+                *approx_start_line = target_line;
+            }
+            return Ok(());
+        }
+
+        if let TabViewMode::Normal {
+            content,
+            scroll_top_line,
+        } = &mut self.mode
+        {
+            let max_idx = content.line_count().saturating_sub(1);
+            let target_idx = (target_line as usize).saturating_sub(1).min(max_idx);
+            content.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentStart,
+            ));
+            for _ in 0..target_idx {
+                content.perform(text_editor::Action::Move(text_editor::Motion::Down));
+            }
+            *scroll_top_line = target_idx.saturating_sub(4) as f32;
+        }
+        Ok(())
     }
 
     pub fn jump_to_byte_offset(&mut self, byte_offset: u64) {
@@ -195,6 +310,7 @@ pub enum Message {
     OpenGotoLine,
     GotoLineInputChanged(String),
     SubmitGotoLine,
+    JumpToLine(u64),
 
     // Phase 1: Find & Replace
     OpenFindBar(bool),
@@ -214,7 +330,7 @@ pub enum Message {
     OpenFolderSearch,
     FolderSearchQueryChanged(String),
     RunFolderSearch,
-    OpenFolderHit(PathBuf, u64),
+    OpenFolderHit(PathBuf, u64, usize),
 
     // Phase 1: Split View
     ToggleSplitView,
@@ -497,7 +613,7 @@ impl AppState {
         let text = self
             .active_tab()
             .and_then(|t| match &t.mode {
-                TabViewMode::Normal { content } => Some(content.text()),
+                TabViewMode::Normal { content, .. } => Some(content.text()),
                 TabViewMode::LargeVirtual { .. } => None,
             })
             .unwrap_or_default();
@@ -524,6 +640,7 @@ impl AppState {
             doc: Document::new_untitled(),
             mode: TabViewMode::Normal {
                 content: text_editor::Content::new(),
+                scroll_top_line: 0.0,
             },
             dirty: false,
             external_change_pending: false,
@@ -586,6 +703,7 @@ impl AppState {
                         window_dirty: false,
                         approx_start_line: 1,
                         scroll_ratio: 0.0,
+                        scroll_top_line: 0.0,
                         last_read_us: 0,
                     }
                 } else {
@@ -596,6 +714,7 @@ impl AppState {
                         .unwrap_or_default();
                     TabViewMode::Normal {
                         content: text_editor::Content::with_text(&text),
+                        scroll_top_line: 0.0,
                     }
                 };
 
@@ -654,7 +773,7 @@ impl AppState {
             return false;
         };
 
-        if let TabViewMode::Normal { content } = &tab.mode {
+        if let TabViewMode::Normal { content, .. } = &tab.mode {
             let text = content.text();
             // Auto-create lightweight checkpoint before overwriting on Save
             let key = document_key(tab.doc.path().or(Some(target.as_path())), &tab.id);
@@ -721,7 +840,7 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(idx) else {
             return;
         };
-        if let TabViewMode::Normal { content } = &tab.mode {
+        if let TabViewMode::Normal { content, .. } = &tab.mode {
             let filename = tab
                 .draft_file
                 .get_or_insert_with(|| format!("{}.draft", tab.id))
@@ -737,7 +856,7 @@ impl AppState {
         let mut records = Vec::with_capacity(self.tabs.len());
         for tab in &mut self.tabs {
             if tab.dirty
-                && let TabViewMode::Normal { content } = &tab.mode
+                && let TabViewMode::Normal { content, .. } = &tab.mode
             {
                 let filename = tab
                     .draft_file
@@ -802,6 +921,7 @@ impl AppState {
                     window_dirty: false,
                     approx_start_line: 1,
                     scroll_ratio: rec.scroll_ratio,
+                    scroll_top_line: 0.0,
                     last_read_us: 0,
                 }
             } else {
@@ -820,6 +940,7 @@ impl AppState {
                 });
                 TabViewMode::Normal {
                     content: text_editor::Content::with_text(&restored_text),
+                    scroll_top_line: 0.0,
                 }
             };
 
@@ -869,7 +990,7 @@ impl AppState {
         };
 
         // Sync normal mode text into doc buffer so streaming search sees latest edits
-        if let TabViewMode::Normal { content } = &tab.mode {
+        if let TabViewMode::Normal { content, .. } = &tab.mode {
             let text = content.text();
             let _ = tab.doc.replace_all_from_editor_text(&text);
         }
@@ -900,7 +1021,7 @@ impl AppState {
             return;
         };
         match &mut tab.mode {
-            TabViewMode::Normal { content } => {
+            TabViewMode::Normal { content, .. } => {
                 let text = content.text();
                 match replace_all_in_str(&text, &opts, &replacement) {
                     Ok((new_text, count)) => {
@@ -931,7 +1052,7 @@ impl AppState {
             return;
         };
         match &mut tab.mode {
-            TabViewMode::Normal { content } => {
+            TabViewMode::Normal { content, .. } => {
                 let text = content.text();
                 match apply_transform(&text, tool) {
                     Ok(transformed) => {
@@ -996,7 +1117,7 @@ impl AppState {
             .flatten()
             .unwrap_or_default();
         let mem_text = match &tab.mode {
-            TabViewMode::Normal { content } => content.text(),
+            TabViewMode::Normal { content, .. } => content.text(),
             TabViewMode::LargeVirtual { .. } => String::new(),
         };
         let report = diff_lines(&disk_text, &mem_text, true, 3);
@@ -1043,11 +1164,11 @@ impl AppState {
         }
 
         let left_text = match &left_tab.mode {
-            TabViewMode::Normal { content } => content.text(),
+            TabViewMode::Normal { content, .. } => content.text(),
             TabViewMode::LargeVirtual { .. } => String::new(),
         };
         let right_text = match &right_tab.mode {
-            TabViewMode::Normal { content } => content.text(),
+            TabViewMode::Normal { content, .. } => content.text(),
             TabViewMode::LargeVirtual { .. } => String::new(),
         };
         let report = diff_lines(&left_text, &right_text, true, 3);
@@ -1084,6 +1205,7 @@ impl AppState {
                     {
                         tab.mode = TabViewMode::Normal {
                             content: text_editor::Content::with_text(&text),
+                            scroll_top_line: 0.0,
                         };
                     }
                     tab.external_change_pending = false;
@@ -1173,11 +1295,41 @@ impl AppState {
             }
             Message::EditorAction(action) => {
                 let is_edit = matches!(action, text_editor::Action::Edit(_));
+                let scroll_delta = match &action {
+                    text_editor::Action::Scroll { lines } => Some(*lines),
+                    _ => None,
+                };
+                let move_dir = match &action {
+                    text_editor::Action::Move(
+                        text_editor::Motion::Down | text_editor::Motion::PageDown,
+                    ) => Some(1),
+                    text_editor::Action::Move(
+                        text_editor::Motion::Up | text_editor::Motion::PageUp,
+                    ) => Some(-1),
+                    _ => None,
+                };
+
                 let mut need_draft_persist = false;
+                let mut auto_slide: Option<bool> = None;
+
                 if let Some(tab) = self.active_tab_mut() {
                     match &mut tab.mode {
-                        TabViewMode::Normal { content } => {
+                        TabViewMode::Normal {
+                            content,
+                            scroll_top_line,
+                        } => {
                             content.perform(action);
+                            let max_scroll = content.line_count().saturating_sub(1) as f32;
+                            if let Some(dl) = scroll_delta {
+                                *scroll_top_line = (*scroll_top_line + dl as f32).clamp(0.0, max_scroll);
+                            } else {
+                                let cur = content.cursor().position.line as f32;
+                                if cur < *scroll_top_line {
+                                    *scroll_top_line = cur;
+                                } else if cur > *scroll_top_line + 34.0 {
+                                    *scroll_top_line = (cur - 34.0).max(0.0);
+                                }
+                            }
                             if is_edit {
                                 tab.dirty = true;
                                 need_draft_persist = true;
@@ -1186,14 +1338,47 @@ impl AppState {
                         TabViewMode::LargeVirtual {
                             content,
                             window_dirty,
+                            scroll_top_line,
                             ..
                         } => {
-                            content.perform(action);
+                            let line_count = content.line_count().max(1);
+                            let cur_line_before = content.cursor().position.line;
+
+                            // Detect hitting top or bottom edge via keyboard arrows or mouse wheel
+                            if let Some(dl) = scroll_delta {
+                                let next_scroll = *scroll_top_line + dl as f32;
+                                if dl > 0 && next_scroll >= (line_count.saturating_sub(28) as f32) {
+                                    auto_slide = Some(true);
+                                } else if dl < 0 && next_scroll <= 0.0 {
+                                    auto_slide = Some(false);
+                                } else {
+                                    *scroll_top_line =
+                                        next_scroll.clamp(0.0, line_count.saturating_sub(1) as f32);
+                                    content.perform(action);
+                                }
+                            } else if move_dir == Some(1) && cur_line_before + 2 >= line_count {
+                                auto_slide = Some(true);
+                            } else if move_dir == Some(-1) && cur_line_before == 0 {
+                                auto_slide = Some(false);
+                            } else {
+                                content.perform(action);
+                                let cur = content.cursor().position.line as f32;
+                                if cur < *scroll_top_line {
+                                    *scroll_top_line = cur;
+                                } else if cur > *scroll_top_line + 34.0 {
+                                    *scroll_top_line = (cur - 34.0).max(0.0);
+                                }
+                            }
+
                             if is_edit {
                                 *window_dirty = true;
                                 tab.dirty = true;
                             }
                         }
+                    }
+
+                    if let Some(forward) = auto_slide {
+                        tab.slide_large_window(forward);
                     }
                 }
                 if need_draft_persist {
@@ -1248,32 +1433,19 @@ impl AppState {
                 if let Ok(line_no) = target_res
                     && line_no >= 1
                 {
-                    let mut toast = None;
-                    if let Some(tab) = self.active_tab_mut() {
-                        if tab.is_large_mode() {
-                            match tab.doc.byte_offset_of_line(line_no) {
-                                Ok(off) => {
-                                    tab.jump_to_byte_offset(off);
-                                    toast = Some(format!("已跳转到第 {line_no} 行 (字节偏移 {off})"));
-                                }
-                                Err(e) => toast = Some(format!("跳转失败: {e}")),
-                            }
-                        } else if let TabViewMode::Normal { content } = &mut tab.mode {
-                            let target_idx = (line_no as usize).saturating_sub(1);
-                            content.perform(text_editor::Action::Move(
-                                text_editor::Motion::DocumentStart,
-                            ));
-                            for _ in 0..target_idx.min(content.line_count().saturating_sub(1)) {
-                                content.perform(text_editor::Action::Move(
-                                    text_editor::Motion::Down,
-                                ));
-                            }
-                            toast = Some(format!("已定位到第 {line_no} 行"));
-                        }
+                    return self.update(Message::JumpToLine(line_no));
+                }
+            }
+            Message::JumpToLine(line_no) => {
+                let mut toast = None;
+                if let Some(tab) = self.active_tab_mut() {
+                    match tab.jump_to_line(line_no) {
+                        Ok(()) => toast = Some(format!("已定位到第 {line_no} 行")),
+                        Err(e) => toast = Some(format!("跳转失败: {e}")),
                     }
-                    if let Some(t) = toast {
-                        self.status_toast = t;
-                    }
+                }
+                if let Some(t) = toast {
+                    self.status_toast = t;
                 }
             }
             Message::OpenFindBar(with_replace) => {
@@ -1317,9 +1489,19 @@ impl AppState {
             Message::JumpToSearchMatch(idx) => {
                 if let Some(m) = self.find_matches.get(idx).cloned() {
                     if let Some(tab) = self.active_tab_mut() {
-                        tab.jump_to_byte_offset(m.byte_offset);
+                        if tab.is_large_mode() {
+                            tab.jump_to_byte_offset(m.byte_offset);
+                            if let TabViewMode::LargeVirtual {
+                                approx_start_line, ..
+                            } = &mut tab.mode
+                            {
+                                *approx_start_line = m.line_number;
+                            }
+                        } else {
+                            let _ = tab.jump_to_line(m.line_number);
+                        }
                     }
-                    self.status_toast = format!("定位到字节偏移 {} : {}", m.byte_offset, m.preview);
+                    self.status_toast = format!("定位到第 {} 行: {}", m.line_number, m.preview);
                 }
             }
             Message::ToggleSidebar => {
@@ -1379,10 +1561,14 @@ impl AppState {
                     }
                 }
             }
-            Message::OpenFolderHit(path, byte_off) => {
+            Message::OpenFolderHit(path, byte_off, line_no) => {
                 self.open_path(path);
                 if let Some(tab) = self.active_tab_mut() {
-                    tab.jump_to_byte_offset(byte_off);
+                    if tab.is_large_mode() {
+                        tab.jump_to_byte_offset(byte_off);
+                    } else {
+                        let _ = tab.jump_to_line(line_no as u64);
+                    }
                 }
             }
             Message::ToggleSplitView => {
@@ -1439,7 +1625,7 @@ impl AppState {
                 if let Some(tab) = self.active_tab() {
                     let key = document_key(tab.doc.path(), &tab.id);
                     match &tab.mode {
-                        TabViewMode::Normal { content } => {
+                        TabViewMode::Normal { content, .. } => {
                             let bytes = content.text().into_bytes();
                             match create_checkpoint(&self.paths, &key, label, true, &bytes) {
                                 Ok(_) => {
@@ -1465,7 +1651,7 @@ impl AppState {
                 {
                     let cp_text = String::from_utf8_lossy(&bytes).into_owned();
                     let cur_text = match &tab.mode {
-                        TabViewMode::Normal { content } | TabViewMode::LargeVirtual { content, .. } => {
+                        TabViewMode::Normal { content, .. } | TabViewMode::LargeVirtual { content, .. } => {
                             content.text()
                         }
                     };
@@ -1489,7 +1675,7 @@ impl AppState {
                 {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
                     if let Some(tab) = self.active_tab_mut()
-                        && let TabViewMode::Normal { content } = &mut tab.mode
+                        && let TabViewMode::Normal { content, .. } = &mut tab.mode
                     {
                         *content = text_editor::Content::with_text(&text);
                         tab.dirty = true;
@@ -1532,6 +1718,7 @@ impl AppState {
                         {
                             tab.mode = TabViewMode::Normal {
                                 content: text_editor::Content::with_text(&text),
+                                scroll_top_line: 0.0,
                             };
                         }
                         self.status_toast = format!("Tail 追踪已更新 ({})", tab.title);
@@ -1611,6 +1798,7 @@ impl AppState {
                     {
                         tab.mode = TabViewMode::Normal {
                             content: text_editor::Content::with_text(&text),
+                            scroll_top_line: 0.0,
                         };
                     }
                     reloaded = true;
@@ -1774,5 +1962,82 @@ impl AppState {
             }
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_window_auto_slide_commits_edits_and_retreats_cleanly() {
+        let dir = std::env::temp_dir().join("nyanotepad_app_state_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("slide_test.log");
+
+        // Create a ~160 KiB file (> 2 * LARGE_WINDOW_BYTES)
+        let mut raw = String::new();
+        for i in 1..=2500 {
+            raw.push_str(&format!("line-{i:04}: payload_content_for_sliding_window_test\n"));
+        }
+        std::fs::write(&path, raw.as_bytes()).unwrap();
+
+        let doc = Document::open(&path).unwrap();
+        let mut tab = DocumentTab {
+            id: "test_large".into(),
+            title: "slide_test.log".into(),
+            doc,
+            mode: TabViewMode::LargeVirtual {
+                content: text_editor::Content::new(),
+                window_start_byte: 0,
+                window_orig_byte_len: 0,
+                window_dirty: false,
+                approx_start_line: 1,
+                scroll_ratio: 0.0,
+                scroll_top_line: 0.0,
+                last_read_us: 0,
+            },
+            dirty: false,
+            external_change_pending: false,
+            tail_mode: false,
+            draft_file: None,
+        };
+        tab.refresh_large_viewport();
+
+        // Simulate editing inside window 0
+        if let TabViewMode::LargeVirtual {
+            content,
+            window_dirty,
+            ..
+        } = &mut tab.mode
+        {
+            let edited = content.text().replacen("line-0001:", "EDITED-0001:", 1);
+            *content = text_editor::Content::with_text(&edited);
+            *window_dirty = true;
+            tab.dirty = true;
+        }
+
+        // Slide forward past the end of window 0 -> must auto-commit edit & advance window_start_byte
+        assert!(tab.slide_large_window(true));
+        if let TabViewMode::LargeVirtual {
+            window_start_byte, ..
+        } = &tab.mode
+        {
+            assert!(*window_start_byte > 0);
+        }
+
+        // Slide back to window 0 -> edit made before sliding MUST still be present!
+        assert!(tab.slide_large_window(false));
+        if let TabViewMode::LargeVirtual { content, .. } = &tab.mode {
+            assert!(content.text().contains("EDITED-0001:"));
+        }
+
+        // Jump to exact line 1500
+        tab.jump_to_line(1500).unwrap();
+        if let TabViewMode::LargeVirtual { content, .. } = &tab.mode {
+            assert!(content.text().contains("line-1500:"));
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 }
