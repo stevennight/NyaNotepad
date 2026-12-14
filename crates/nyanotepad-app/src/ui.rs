@@ -1,5 +1,6 @@
+use crate::icons;
 use crate::state::{
-    AppState, COMMANDS, DiffPayload, DiffViewState, Message, PendingModal, SidebarMode, TabViewMode,
+    AppState, DiffPayload, DiffViewState, Message, PendingModal, SidebarMode, TabViewMode,
 };
 use crate::theme::{self, Palette};
 use iced::highlighter;
@@ -14,8 +15,8 @@ use nyanotepad_core::session::ThemePreference;
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let p = Palette::for_pref(state.config.theme);
 
-    // Right side of the Activity Rail: Tab Bar + Optional Toolbar/Banners + Workspace + Status Bar
-    let mut right_col = column![tab_bar(state, p), h_divider(p)]
+    // Right side of the Activity Rail: Tab Bar + Breadcrumbs + Optional Toolbar/Banners + Workspace
+    let mut right_col = column![tab_bar(state, p), h_divider(p), breadcrumbs_bar(state, p), h_divider(p)]
         .spacing(0)
         .width(Fill)
         .height(Fill);
@@ -152,30 +153,28 @@ fn floating_overlay<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
         .into()
 }
 
-/// Slim 44px Zed/VSCode-style left icon rail keeping the top tab bar completely clean.
+/// Slim 44px Zed/VSCode-style left icon rail with crisp vector SVG icons.
 fn activity_rail(state: &AppState, p: Palette) -> Element<'_, Message> {
     let files_active = state.show_sidebar && state.sidebar_mode == SidebarMode::Files;
     let search_active = state.show_sidebar && state.sidebar_mode == SidebarMode::FolderSearch;
     let history_active = state.show_sidebar && state.sidebar_mode == SidebarMode::History;
     let outline_active = state.show_sidebar && state.sidebar_mode == SidebarMode::Outline;
 
-    let rail_btn = |glyph: &'static str, active: bool, msg: Message| {
-        button(
-            container(text(glyph).size(15))
-                .width(Fill)
-                .align_x(Alignment::Center),
-        )
-        .width(Length::Fixed(32.0))
-        .height(Length::Fixed(32.0))
-        .padding(0)
-        .style(theme::rail_button(p, active))
-        .on_press(msg)
+    let rail_icon = |icon: iced::widget::Svg<'static>, active: bool, msg: Message| {
+        button(center(icon))
+            .width(Length::Fixed(32.0))
+            .height(Length::Fixed(32.0))
+            .padding(0)
+            .style(theme::rail_button(p, active))
+            .on_press(msg)
     };
+
+    let c = |active: bool| if active { p.accent } else { p.text_muted };
 
     container(
         column![
-            rail_btn(
-                "⊞",
+            rail_icon(
+                icons::files(16.0, c(files_active)),
                 files_active,
                 if files_active {
                     Message::ToggleSidebar
@@ -183,8 +182,8 @@ fn activity_rail(state: &AppState, p: Palette) -> Element<'_, Message> {
                     Message::SwitchSidebarMode(SidebarMode::Files)
                 }
             ),
-            rail_btn(
-                "⌕",
+            rail_icon(
+                icons::search(16.0, c(search_active)),
                 search_active,
                 if search_active {
                     Message::ToggleSidebar
@@ -192,8 +191,8 @@ fn activity_rail(state: &AppState, p: Palette) -> Element<'_, Message> {
                     Message::OpenFolderSearch
                 }
             ),
-            rail_btn(
-                "◷",
+            rail_icon(
+                icons::history(16.0, c(history_active)),
                 history_active,
                 if history_active {
                     Message::ToggleSidebar
@@ -201,8 +200,8 @@ fn activity_rail(state: &AppState, p: Palette) -> Element<'_, Message> {
                     Message::OpenHistorySidebar
                 }
             ),
-            rail_btn(
-                "≡",
+            rail_icon(
+                icons::outline(16.0, c(outline_active)),
                 outline_active,
                 if outline_active {
                     Message::ToggleSidebar
@@ -211,8 +210,16 @@ fn activity_rail(state: &AppState, p: Palette) -> Element<'_, Message> {
                 }
             ),
             Space::new().height(Fill),
-            rail_btn("⌘", state.show_command_palette, Message::ToggleCommandPalette),
-            rail_btn("⚙", state.show_settings, Message::ToggleSettings),
+            rail_icon(
+                icons::command(16.0, c(state.show_command_palette)),
+                state.show_command_palette,
+                Message::ToggleCommandPalette
+            ),
+            rail_icon(
+                icons::settings(16.0, c(state.show_settings)),
+                state.show_settings,
+                Message::ToggleSettings
+            ),
         ]
         .spacing(6)
         .align_x(Alignment::Center)
@@ -225,6 +232,39 @@ fn activity_rail(state: &AppState, p: Palette) -> Element<'_, Message> {
     .into()
 }
 
+fn breadcrumbs_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
+    let crumb_text = if let Some(tab) = state.active_tab() {
+        if let Some(path) = tab.doc.path() {
+            let comps: Vec<String> = path
+                .components()
+                .rev()
+                .take(5)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            comps.join("  ›  ")
+        } else {
+            format!("草稿工作区  ›  {}", tab.title)
+        }
+    } else {
+        "NyaNotepad".into()
+    };
+
+    container(
+        row![
+            text(crumb_text).size(11.5).color(p.text_muted),
+            Space::new().width(Fill),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .style(theme::flat_surface(p.editor_bg))
+    .padding([4, 14])
+    .width(Fill)
+    .into()
+}
+
 fn tab_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
     let mut tabs_row = row![].spacing(4).align_y(Alignment::Center);
 
@@ -232,30 +272,42 @@ fn tab_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
         let is_active = idx == state.active_tab;
         let dirty_dot = if tab.dirty { "● " } else { "" };
         let label = format!("{dirty_dot}{}", tab.title);
+        let icon_color = icons::file_type_color(tab.syntax_extension(), p.text_muted);
 
         let item = container(
             row![
-                button(text(label).size(12.5))
-                    .padding([4, 8])
-                    .style(theme::tab_label_button(p, is_active))
-                    .on_press(Message::SelectTab(idx)),
-                button(text("×").size(12).color(p.text_muted))
-                    .padding([3, 6])
+                button(
+                    row![
+                        icons::file(13.0, icon_color),
+                        text(label).size(12.5),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 8])
+                .style(theme::tab_label_button(p, is_active))
+                .on_press(Message::SelectTab(idx)),
+                button(center(icons::close(11.0, p.text_muted)))
+                    .width(Length::Fixed(20.0))
+                    .height(Length::Fixed(20.0))
+                    .padding(0)
                     .style(theme::ghost_button(p))
                     .on_press(Message::RequestCloseTab(idx)),
             ]
-            .spacing(0)
+            .spacing(2)
             .align_y(Alignment::Center),
         )
         .style(theme::tab_container(p, is_active))
-        .padding([1, 2]);
+        .padding([1, 4]);
 
         tabs_row = tabs_row.push(item);
     }
 
     tabs_row = tabs_row.push(
-        button(text("+").size(15).color(p.text_muted))
-            .padding([2, 8])
+        button(center(icons::plus(14.0, p.text_muted)))
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(26.0))
+            .padding(0)
             .style(theme::ghost_button(p))
             .on_press(Message::NewTab),
     );
@@ -266,50 +318,54 @@ fn tab_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
             scrollable::Scrollbar::new().width(3).scroller_width(3),
         ));
 
-    // Minimalist right-side actions (only 4-5 ultra-clean controls)
+    // Crisp icon-only right-side actions (Zed/VSCode style)
     let is_md = state.active_tab().is_some_and(|t| t.is_markdown());
+    let icon_btn = |svg_el: iced::widget::Svg<'static>, active: bool, msg: Message| {
+        button(center(svg_el))
+            .width(Length::Fixed(28.0))
+            .height(Length::Fixed(26.0))
+            .padding(0)
+            .style(theme::rail_button(p, active))
+            .on_press(msg)
+    };
+    let c = |active: bool| if active { p.accent } else { p.text_muted };
+
     let mut actions = row![].spacing(4).align_y(Alignment::Center);
 
     if is_md || state.show_markdown_preview {
-        actions = actions.push(
-            button(text("预览").size(11.5))
-                .padding([4, 8])
-                .style(theme::pill_toggle(p, state.show_markdown_preview))
-                .on_press(Message::ToggleMarkdownPreview),
-        );
+        actions = actions.push(icon_btn(
+            icons::preview(15.0, c(state.show_markdown_preview)),
+            state.show_markdown_preview,
+            Message::ToggleMarkdownPreview,
+        ));
     }
 
     actions = actions
-        .push(
-            button(text("查找").size(11.5))
-                .padding([4, 8])
-                .style(theme::pill_toggle(p, state.show_find_bar))
-                .on_press(Message::OpenFindBar(false)),
-        )
-        .push(
-            button(text("分屏").size(11.5))
-                .padding([4, 8])
-                .style(theme::pill_toggle(p, state.split_tab.is_some()))
-                .on_press(Message::ToggleSplitView),
-        )
-        .push(
-            button(text("对比").size(11.5))
-                .padding([4, 8])
-                .style(theme::pill_toggle(p, state.diff_view.is_some()))
-                .on_press(Message::CompareActiveWithDisk),
-        )
-        .push(
-            button(text("打开").size(11.5).color(p.text_muted))
-                .padding([4, 7])
-                .style(theme::ghost_button(p))
-                .on_press(Message::OpenFileDialog),
-        )
-        .push(
-            button(text("保存").size(11.5).color(p.text_muted))
-                .padding([4, 7])
-                .style(theme::ghost_button(p))
-                .on_press(Message::SaveActive),
-        );
+        .push(icon_btn(
+            icons::search(14.5, c(state.show_find_bar)),
+            state.show_find_bar,
+            Message::OpenFindBar(false),
+        ))
+        .push(icon_btn(
+            icons::split(15.0, c(state.split_tab.is_some())),
+            state.split_tab.is_some(),
+            Message::ToggleSplitView,
+        ))
+        .push(icon_btn(
+            icons::diff(15.0, c(state.diff_view.is_some())),
+            state.diff_view.is_some(),
+            Message::CompareActiveWithDisk,
+        ))
+        .push(icon_btn(
+            icons::open(15.0, p.text_muted),
+            false,
+            Message::OpenFileDialog,
+        ))
+        .push(icon_btn(
+            icons::save(15.0, p.text_muted),
+            false,
+            Message::SaveActive,
+        ));
 
     container(
         row![tabs_scroll.width(Fill), actions]
@@ -349,14 +405,16 @@ fn compact_toolbar(state: &AppState, p: Palette) -> Element<'_, Message> {
 fn find_replace_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
     let match_info = if state.find_query.is_empty() {
         String::new()
-    } else if state.find_truncated {
-        format!("{}+ 处匹配", state.find_matches.len())
+    } else if state.find_matches.is_empty() {
+        "无匹配".into()
     } else {
-        format!("{} 处匹配", state.find_matches.len())
+        let cur = state.find_current_idx.map(|i| i + 1).unwrap_or(1);
+        let suffix = if state.find_truncated { "+" } else { "" };
+        format!("{cur} / {}{suffix}", state.find_matches.len())
     };
 
     let find_row = row![
-        text_input("查找内容（Enter 流式搜索）...", &state.find_query)
+        text_input("查找内容（Enter 搜索）...", &state.find_query)
             .on_input(Message::FindQueryChanged)
             .on_submit(Message::RunFindInActive)
             .style(theme::custom_input(p))
@@ -375,22 +433,32 @@ fn find_replace_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
             .padding([4, 8])
             .style(theme::pill_toggle(p, state.find_whole_word))
             .on_press(Message::ToggleFindWholeWord),
-        button(text("查找").size(11.5))
-            .padding([4, 10])
-            .style(theme::pill_toggle(p, true))
-            .on_press(Message::RunFindInActive),
+        button(center(icons::chev_up(14.0, p.text_primary)))
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(26.0))
+            .padding(0)
+            .style(theme::ghost_button(p))
+            .on_press(Message::FindPrevMatch),
+        button(center(icons::chev_down(14.0, p.text_primary)))
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(26.0))
+            .padding(0)
+            .style(theme::ghost_button(p))
+            .on_press(Message::FindNextMatch),
         button(text(if state.show_replace_row { "收起替换" } else { "替换" }).size(11.5))
             .padding([4, 8])
             .style(theme::ghost_button(p))
             .on_press(Message::OpenFindBar(!state.show_replace_row)),
-        text(match_info).size(11.5).color(p.text_muted),
+        text(match_info).size(11.5).color(p.accent),
         Space::new().width(Fill),
-        button(text("×").size(14).color(p.text_muted))
-            .padding([2, 8])
+        button(center(icons::close(13.0, p.text_muted)))
+            .width(Length::Fixed(24.0))
+            .height(Length::Fixed(24.0))
+            .padding(0)
             .style(theme::ghost_button(p))
             .on_press(Message::CloseFindBar),
     ]
-    .spacing(6)
+    .spacing(5)
     .align_y(Alignment::Center);
 
     let mut bar = column![find_row].spacing(6);
@@ -978,33 +1046,33 @@ fn diff_view_panel(dv: &DiffViewState, p: Palette) -> Element<'_, Message> {
 }
 
 fn command_palette(state: &AppState, p: Palette) -> Element<'_, Message> {
-    let q = state.command_query.trim().to_ascii_lowercase();
+    let filtered = state.filtered_commands();
     let mut list = column![].spacing(2);
 
-    for cmd in COMMANDS {
-        if !q.is_empty() && !cmd.label.to_ascii_lowercase().contains(&q) {
-            continue;
-        }
+    for (idx, cmd) in filtered.iter().enumerate() {
+        let selected = idx == state.command_selected_idx;
+        let row_content = row![
+            text(cmd.label)
+                .size(13)
+                .color(if selected { p.accent } else { p.text_primary }),
+            Space::new().width(Fill),
+            text(cmd.shortcut).size(11.5).color(p.text_muted),
+        ]
+        .align_y(Alignment::Center);
+
         list = list.push(
-            button(
-                row![
-                    text(cmd.label).size(13).color(p.text_primary),
-                    Space::new().width(Fill),
-                    text(cmd.shortcut).size(11.5).color(p.text_muted),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .width(Fill)
-            .padding([6, 10])
-            .style(theme::ghost_button(p))
-            .on_press(Message::ExecuteCommand(cmd.id)),
+            button(row_content)
+                .width(Fill)
+                .padding([7, 10])
+                .style(theme::rail_button(p, selected))
+                .on_press(Message::ExecuteCommand(cmd.id)),
         );
     }
 
     container(
         column![
             row![
-                text("命令面板").size(13.5).color(p.accent),
+                text("命令面板（↑/↓ 选择 · Enter 执行）").size(12.5).color(p.accent),
                 Space::new().width(Fill),
                 button(text("Esc").size(11.5).color(p.text_muted))
                     .padding([2, 8])
@@ -1017,6 +1085,7 @@ fn command_palette(state: &AppState, p: Palette) -> Element<'_, Message> {
                 &state.command_query,
             )
             .on_input(Message::CommandQueryChanged)
+            .on_submit(Message::CommandPaletteExecuteSelected)
             .style(theme::custom_input(p))
             .padding(9),
             scrollable(list)
@@ -1312,24 +1381,30 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
             };
             let ext = tab.syntax_extension();
             let line_count = content.line_count().max(1);
+            let active_line_1based = content.cursor().position.line + 1;
             let first_line = (scroll_top_line.floor().max(0.0) as usize).min(line_count.saturating_sub(1));
-            let last_line = (first_line + 120).min(line_count);
-            let gutter_nums: String = ((first_line + 1)..=last_line)
-                .map(|n| format!("{n:>4}"))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let last_line = (first_line + 80).min(line_count);
+            let mut gutter_col = column![].spacing(0);
+            for n in (first_line + 1)..=last_line {
+                let color = if n == active_line_1based {
+                    p.accent
+                } else {
+                    p.text_muted
+                };
+                gutter_col = gutter_col.push(
+                    text(format!("{n:>4}"))
+                        .font(Font::MONOSPACE)
+                        .line_height(1.45)
+                        .size(state.config.font_size)
+                        .color(color),
+                );
+            }
 
-            let gutter = container(
-                text(gutter_nums)
-                    .font(Font::MONOSPACE)
-                    .line_height(1.45)
-                    .size(state.config.font_size)
-                    .color(p.text_muted),
-            )
-            .style(theme::flat_surface(p.gutter_bg))
-            .padding([12, 10])
-            .width(Length::Fixed(52.0))
-            .height(Fill);
+            let gutter = container(gutter_col)
+                .style(theme::flat_surface(p.gutter_bg))
+                .padding([12, 10])
+                .width(Length::Fixed(52.0))
+                .height(Fill);
 
             let editor_widget: Element<'_, Message> = if state.config.word_wrap {
                 text_editor(content)
@@ -1394,25 +1469,31 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
         } => {
             // 100% real editor UI: scroll-synced line gutter + directly editable text_editor + right vertical scrollbar!
             let line_count = content.line_count().max(1);
+            let active_rel = content.cursor().position.line;
             let first_rel = (scroll_top_line.floor().max(0.0) as usize).min(line_count.saturating_sub(1));
-            let last_rel = (first_rel + 120).min(line_count);
+            let last_rel = (first_rel + 80).min(line_count);
             let start_ln = (*approx_start_line).max(1);
-            let gutter_nums: String = (first_rel..last_rel)
-                .map(|i| format!("{:>7}", start_ln + i as u64))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let mut gutter_col = column![].spacing(0);
+            for i in first_rel..last_rel {
+                let color = if i == active_rel {
+                    p.accent
+                } else {
+                    p.text_muted
+                };
+                gutter_col = gutter_col.push(
+                    text(format!("{:>7}", start_ln + i as u64))
+                        .font(Font::MONOSPACE)
+                        .line_height(1.45)
+                        .size(state.config.font_size)
+                        .color(color),
+                );
+            }
 
-            let gutter = container(
-                text(gutter_nums)
-                    .font(Font::MONOSPACE)
-                    .line_height(1.45)
-                    .size(state.config.font_size)
-                    .color(p.text_muted),
-            )
-            .style(theme::flat_surface(p.gutter_bg))
-            .padding([12, 10])
-            .width(Length::Fixed(76.0))
-            .height(Fill);
+            let gutter = container(gutter_col)
+                .style(theme::flat_surface(p.gutter_bg))
+                .padding([12, 10])
+                .width(Length::Fixed(76.0))
+                .height(Fill);
 
             let editor_widget: Element<'_, Message> = if state.config.word_wrap {
                 text_editor(content)
@@ -1495,7 +1576,17 @@ fn status_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
     let cursor_info = match &tab.mode {
         TabViewMode::Normal { content, .. } => {
             let pos = content.cursor().position;
-            format!("Ln {}, Col {} · ", pos.line + 1, pos.column + 1)
+            let sel = content
+                .selection()
+                .map(|s| format!(" (选中 {} 字符)", s.chars().count()))
+                .unwrap_or_default();
+            format!(
+                "Ln {}, Col {}{} · 共 {} 行 · ",
+                pos.line + 1,
+                pos.column + 1,
+                sel,
+                content.line_count()
+            )
         }
         TabViewMode::LargeVirtual {
             content,
@@ -1505,10 +1596,15 @@ fn status_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
             ..
         } => {
             let pos = content.cursor().position;
+            let sel = content
+                .selection()
+                .map(|s| format!(" (选中 {} 字符)", s.chars().count()))
+                .unwrap_or_default();
             format!(
-                "~Ln {}, Col {} ({:.1}%, {}µs) · ",
+                "~Ln {}, Col {}{} ({:.1}%, {}µs) · ",
                 approx_start_line + pos.line as u64,
                 pos.column + 1,
+                sel,
                 scroll_ratio * 100.0,
                 last_read_us
             )

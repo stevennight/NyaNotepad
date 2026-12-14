@@ -321,8 +321,12 @@ pub enum Message {
     ToggleFindRegex,
     ToggleFindWholeWord,
     RunFindInActive,
+    FindNextMatch,
+    FindPrevMatch,
     RunReplaceAllInActive,
     JumpToSearchMatch(usize),
+    DuplicateCurrentLine,
+    DeleteCurrentLine,
 
     // Phase 1: Sidebar & Folder Search
     ToggleSidebar,
@@ -379,6 +383,8 @@ pub enum Message {
     // Command Palette
     ToggleCommandPalette,
     CommandQueryChanged(String),
+    CommandPaletteMove(i32),
+    CommandPaletteExecuteSelected,
     ExecuteCommand(CommandId),
     DismissOverlays,
 
@@ -495,6 +501,7 @@ pub struct AppState {
     pub find_use_regex: bool,
     pub find_whole_word: bool,
     pub find_matches: Vec<SearchMatch>,
+    pub find_current_idx: Option<usize>,
     pub find_truncated: bool,
 
     // Sidebar / Workspace folder state
@@ -518,6 +525,7 @@ pub struct AppState {
     pub goto_line_input: String,
     pub show_command_palette: bool,
     pub command_query: String,
+    pub command_selected_idx: usize,
     pub pending_modal: Option<PendingModal>,
     pub hovered_file: Option<PathBuf>,
 }
@@ -544,6 +552,7 @@ impl AppState {
             find_use_regex: false,
             find_whole_word: false,
             find_matches: Vec::new(),
+            find_current_idx: None,
             find_truncated: false,
             show_sidebar: false,
             sidebar_mode: SidebarMode::Files,
@@ -563,6 +572,7 @@ impl AppState {
             goto_line_input: String::new(),
             show_command_palette: false,
             command_query: String::new(),
+            command_selected_idx: 0,
             pending_modal: None,
             hovered_file: None,
         };
@@ -590,6 +600,14 @@ impl AppState {
 
     pub fn active_tab_mut(&mut self) -> Option<&mut DocumentTab> {
         self.tabs.get_mut(self.active_tab)
+    }
+
+    pub fn filtered_commands(&self) -> Vec<&'static CommandSpec> {
+        let q = self.command_query.trim().to_ascii_lowercase();
+        COMMANDS
+            .iter()
+            .filter(|cmd| q.is_empty() || cmd.label.to_ascii_lowercase().contains(&q))
+            .collect()
     }
 
     pub fn any_tail_active(&self) -> bool {
@@ -1000,6 +1018,11 @@ impl AppState {
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.find_matches = report.matches;
                 self.find_truncated = report.truncated;
+                self.find_current_idx = if self.find_matches.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                };
                 let suffix = if self.find_truncated { "+" } else { "" };
                 self.status_toast = format!(
                     "找到 {}{} 处匹配 ({:.1} ms)",
@@ -1007,6 +1030,9 @@ impl AppState {
                     suffix,
                     ms
                 );
+                if self.find_current_idx.is_some() {
+                    let _ = self.update(Message::JumpToSearchMatch(0));
+                }
             }
             Err(e) => {
                 self.status_toast = format!("查找表达式错误: {e}");
@@ -1483,11 +1509,72 @@ impl AppState {
             Message::RunFindInActive => {
                 self.run_find_in_active();
             }
+            Message::FindNextMatch => {
+                if self.find_matches.is_empty() {
+                    self.run_find_in_active();
+                } else {
+                    let next = self
+                        .find_current_idx
+                        .map(|i| (i + 1) % self.find_matches.len())
+                        .unwrap_or(0);
+                    return self.update(Message::JumpToSearchMatch(next));
+                }
+            }
+            Message::FindPrevMatch => {
+                if self.find_matches.is_empty() {
+                    self.run_find_in_active();
+                } else {
+                    let len = self.find_matches.len();
+                    let prev = self
+                        .find_current_idx
+                        .map(|i| if i == 0 { len - 1 } else { i - 1 })
+                        .unwrap_or(0);
+                    return self.update(Message::JumpToSearchMatch(prev));
+                }
+            }
+            Message::DuplicateCurrentLine => {
+                if let Some(tab) = self.active_tab_mut()
+                    && let TabViewMode::Normal { content, .. } = &mut tab.mode
+                {
+                    let line_idx = content.cursor().position.line;
+                    let raw = content.text();
+                    let mut lines: Vec<&str> = raw.split('\n').collect();
+                    if line_idx < lines.len() {
+                        let dup = lines[line_idx];
+                        lines.insert(line_idx + 1, dup);
+                        let new_text = lines.join("\n");
+                        *content = text_editor::Content::with_text(&new_text);
+                        tab.dirty = true;
+                        let _ = tab.jump_to_line((line_idx + 2) as u64);
+                        let idx = self.active_tab;
+                        self.persist_tab_draft(idx);
+                    }
+                }
+            }
+            Message::DeleteCurrentLine => {
+                if let Some(tab) = self.active_tab_mut()
+                    && let TabViewMode::Normal { content, .. } = &mut tab.mode
+                {
+                    let line_idx = content.cursor().position.line;
+                    let raw = content.text();
+                    let mut lines: Vec<&str> = raw.split('\n').collect();
+                    if line_idx < lines.len() {
+                        lines.remove(line_idx);
+                        let new_text = lines.join("\n");
+                        *content = text_editor::Content::with_text(&new_text);
+                        tab.dirty = true;
+                        let _ = tab.jump_to_line((line_idx + 1).min(lines.len().max(1)) as u64);
+                        let idx = self.active_tab;
+                        self.persist_tab_draft(idx);
+                    }
+                }
+            }
             Message::RunReplaceAllInActive => {
                 self.run_replace_all_in_active();
             }
             Message::JumpToSearchMatch(idx) => {
                 if let Some(m) = self.find_matches.get(idx).cloned() {
+                    self.find_current_idx = Some(idx);
                     if let Some(tab) = self.active_tab_mut() {
                         if tab.is_large_mode() {
                             tab.jump_to_byte_offset(m.byte_offset);
@@ -1878,9 +1965,29 @@ impl AppState {
             Message::ToggleCommandPalette => {
                 self.show_command_palette = !self.show_command_palette;
                 self.command_query.clear();
+                self.command_selected_idx = 0;
             }
             Message::CommandQueryChanged(q) => {
                 self.command_query = q;
+                self.command_selected_idx = 0;
+            }
+            Message::CommandPaletteMove(delta) => {
+                if self.show_command_palette {
+                    let count = self.filtered_commands().len();
+                    if count > 0 {
+                        let cur = self.command_selected_idx as i32;
+                        self.command_selected_idx = (cur + delta).rem_euclid(count as i32) as usize;
+                    }
+                }
+            }
+            Message::CommandPaletteExecuteSelected => {
+                if self.show_command_palette {
+                    let cmds = self.filtered_commands();
+                    if let Some(cmd) = cmds.get(self.command_selected_idx) {
+                        let id = cmd.id;
+                        return self.update(Message::ExecuteCommand(id));
+                    }
+                }
             }
             Message::ExecuteCommand(cmd) => {
                 self.show_command_palette = false;

@@ -1,3 +1,4 @@
+mod icons;
 mod state;
 mod theme;
 mod ui;
@@ -47,6 +48,9 @@ fn map_shortcut(key: &Key, modifiers: Modifiers) -> Option<Message> {
     let cmd = modifiers.command();
     match key {
         Key::Named(keyboard::key::Named::Escape) => Some(Message::DismissOverlays),
+        Key::Named(keyboard::key::Named::ArrowDown) if !cmd => Some(Message::CommandPaletteMove(1)),
+        Key::Named(keyboard::key::Named::ArrowUp) if !cmd => Some(Message::CommandPaletteMove(-1)),
+        Key::Named(keyboard::key::Named::Enter) if !cmd => Some(Message::CommandPaletteExecuteSelected),
         Key::Named(keyboard::key::Named::PageDown) if !cmd => Some(Message::LargePageStep(32768)),
         Key::Named(keyboard::key::Named::PageUp) if !cmd => Some(Message::LargePageStep(-32768)),
         Key::Character(c) if cmd => {
@@ -56,6 +60,8 @@ fn map_shortcut(key: &Key, modifiers: Modifiers) -> Option<Message> {
                     "p" => Some(Message::ToggleCommandPalette),
                     "s" => Some(Message::SaveAsActive),
                     "f" => Some(Message::OpenFolderSearch),
+                    "d" => Some(Message::DuplicateCurrentLine),
+                    "k" => Some(Message::DeleteCurrentLine),
                     _ => None,
                 }
             } else {
@@ -73,6 +79,15 @@ fn map_shortcut(key: &Key, modifiers: Modifiers) -> Option<Message> {
                     "," => Some(Message::ToggleSettings),
                     "=" | "+" => Some(Message::AdjustFontSize(1.0)),
                     "-" => Some(Message::AdjustFontSize(-1.0)),
+                    "1" => Some(Message::SelectTab(0)),
+                    "2" => Some(Message::SelectTab(1)),
+                    "3" => Some(Message::SelectTab(2)),
+                    "4" => Some(Message::SelectTab(3)),
+                    "5" => Some(Message::SelectTab(4)),
+                    "6" => Some(Message::SelectTab(5)),
+                    "7" => Some(Message::SelectTab(6)),
+                    "8" => Some(Message::SelectTab(7)),
+                    "9" => Some(Message::SelectTab(8)),
                     _ => None,
                 }
             }
