@@ -25,6 +25,11 @@ pub struct Palette {
     pub diff_add_fg: Color,
     pub diff_del_bg: Color,
     pub diff_del_fg: Color,
+    pub active_line_bg: Color,
+    pub selection_bg: Color,
+    pub match_bg: Color,
+    pub match_active_bg: Color,
+    pub caret: Color,
 }
 
 impl Palette {
@@ -52,6 +57,11 @@ impl Palette {
                 diff_add_fg: Color::from_rgb8(0x9e, 0xce, 0x6a),
                 diff_del_bg: Color::from_rgba8(0xc6, 0x28, 0x28, 0.22),
                 diff_del_fg: Color::from_rgb8(0xf7, 0x76, 0x8e),
+                active_line_bg: Color::from_rgba8(0x2e, 0x33, 0x48, 0.55),
+                selection_bg: Color::from_rgba8(0x7a, 0xa2, 0xf7, 0.28),
+                match_bg: Color::from_rgba8(0xe0, 0xaf, 0x68, 0.28),
+                match_active_bg: Color::from_rgba8(0xff, 0x9e, 0x64, 0.52),
+                caret: Color::from_rgb8(0x7a, 0xa2, 0xf7),
             },
             ThemePreference::Light => Self {
                 rail_bg: Color::from_rgb8(0xe8, 0xea, 0xf0),
@@ -75,6 +85,11 @@ impl Palette {
                 diff_add_fg: Color::from_rgb8(0x15, 0x80, 0x3d),
                 diff_del_bg: Color::from_rgba8(0xdc, 0x26, 0x26, 0.14),
                 diff_del_fg: Color::from_rgb8(0xb9, 0x1c, 0x1c),
+                active_line_bg: Color::from_rgba8(0x25, 0x63, 0xeb, 0.06),
+                selection_bg: Color::from_rgba8(0x25, 0x63, 0xeb, 0.19),
+                match_bg: Color::from_rgba8(0xf5, 0x9e, 0x0b, 0.28),
+                match_active_bg: Color::from_rgba8(0xea, 0x58, 0x0c, 0.42),
+                caret: Color::from_rgb8(0x25, 0x63, 0xeb),
             },
         }
     }

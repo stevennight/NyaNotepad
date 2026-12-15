@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+mod editor_widget;
 mod icons;
 mod state;
 mod theme;
