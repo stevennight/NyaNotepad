@@ -14,6 +14,9 @@ use iced::{
 use nyanotepad_core::search::SearchMatch;
 use nyanotepad_core::session::EditorFontPreference;
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 const ROW_H: f32 = 24.0;
 const FONT_SIZE: f32 = 12.0;
 const META_FONT_SIZE: f32 = 11.5;
@@ -47,41 +50,118 @@ struct SearchResultsList<'a> {
     height: f32,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ResultsCacheKey {
+    match_sig: u64,
+    first_row: usize,
+    end_row: usize,
+    font_pref: EditorFontPreference,
+}
+
+struct CachedResultRow {
+    idx: usize,
+    paragraph: GraphicsParagraph,
+}
+
 #[derive(Default)]
 struct ResultsWidgetState {
     scroll_y: f32,
     dragging_vbar: bool,
     vbar_grab_offset: f32,
     last_active_idx: Option<usize>,
-    last_match_sig: (usize, u64, u64),
+    last_match_sig: u64,
+    /// Strong references to visible rows' `GraphicsParagraph`s so `iced_wgpu`'s `Weak` handles
+    /// inside `draw_paragraph` remain 100% alive through the GPU render pass!
+    cache_key: Option<ResultsCacheKey>,
+    cached_rows: Vec<CachedResultRow>,
 }
 
 impl ResultsWidgetState {
+    fn compute_sig(matches: &[SearchMatch]) -> u64 {
+        let mut h = DefaultHasher::new();
+        matches.len().hash(&mut h);
+        if let Some(first) = matches.first() {
+            first.byte_offset.hash(&mut h);
+            first.byte_len.hash(&mut h);
+            first.line_number.hash(&mut h);
+            first.preview.hash(&mut h);
+        }
+        if let Some(last) = matches.last() {
+            last.byte_offset.hash(&mut h);
+            last.byte_len.hash(&mut h);
+            last.line_number.hash(&mut h);
+            last.preview.hash(&mut h);
+        }
+        h.finish()
+    }
+
     fn sync_and_clamp(
         &mut self,
         matches: &[SearchMatch],
         active_idx: Option<usize>,
         viewport_h: f32,
+        font_pref: EditorFontPreference,
     ) {
-        let sig = (
-            matches.len(),
-            matches.first().map(|m| m.byte_offset).unwrap_or(0),
-            matches.last().map(|m| m.byte_offset).unwrap_or(0),
-        );
+        let sig = Self::compute_sig(matches);
         if sig != self.last_match_sig {
             self.last_match_sig = sig;
             self.scroll_y = 0.0;
             self.last_active_idx = None;
+            self.cache_key = None;
+            self.cached_rows.clear();
         }
 
         let max_scroll = max_scroll_y(matches.len(), viewport_h);
         if active_idx != self.last_active_idx {
             self.last_active_idx = active_idx;
             if let Some(idx) = active_idx {
-                self.scroll_y = scroll_to_keep_row_visible(self.scroll_y, idx, viewport_h, max_scroll);
+                self.scroll_y =
+                    scroll_to_keep_row_visible(self.scroll_y, idx, viewport_h, max_scroll);
             }
         }
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+        self.ensure_cache(matches, viewport_h, font_pref);
+    }
+
+    fn ensure_cache(
+        &mut self,
+        matches: &[SearchMatch],
+        viewport_h: f32,
+        font_pref: EditorFontPreference,
+    ) {
+        let first_row = (self.scroll_y / ROW_H).floor().max(0.0) as usize;
+        let visible_rows = (viewport_h / ROW_H).ceil().max(1.0) as usize + 2;
+        let end_row = (first_row + visible_rows).min(matches.len());
+
+        let key = ResultsCacheKey {
+            match_sig: Self::compute_sig(matches),
+            first_row,
+            end_row,
+            font_pref,
+        };
+        if self.cache_key.as_ref() == Some(&key) {
+            return;
+        }
+
+        let font = editor_font(font_pref);
+        let mut rows = Vec::with_capacity(end_row.saturating_sub(first_row));
+        for idx in first_row..end_row {
+            let m = &matches[idx];
+            let paragraph = GraphicsParagraph::with_text(Text {
+                content: m.preview.as_str(),
+                bounds: Size::new(f32::INFINITY, f32::INFINITY),
+                size: Pixels(FONT_SIZE),
+                line_height: text::LineHeight::Absolute(Pixels(LINE_H)),
+                font,
+                align_x: text::Alignment::Left,
+                align_y: iced::alignment::Vertical::Top,
+                shaping: text::Shaping::Advanced,
+                wrapping: text::Wrapping::None,
+            });
+            rows.push(CachedResultRow { idx, paragraph });
+        }
+        self.cached_rows = rows;
+        self.cache_key = Some(key);
     }
 }
 
@@ -89,7 +169,12 @@ fn max_scroll_y(count: usize, viewport_h: f32) -> f32 {
     (count as f32 * ROW_H - viewport_h).max(0.0)
 }
 
-fn scroll_to_keep_row_visible(scroll_y: f32, row_idx: usize, viewport_h: f32, max_scroll: f32) -> f32 {
+fn scroll_to_keep_row_visible(
+    scroll_y: f32,
+    row_idx: usize,
+    viewport_h: f32,
+    max_scroll: f32,
+) -> f32 {
     let row_top = row_idx as f32 * ROW_H;
     let row_bot = row_top + ROW_H;
     if row_top < scroll_y {
@@ -134,8 +219,8 @@ impl<'a> SearchResultsList<'a> {
         let line_digits = max_line.to_string().len().max(4);
         let off_digits = max_off.to_string().len().max(4);
 
-        let line_w = ((line_digits + 1) as f32 * 7.4 + 12.0).ceil();
-        let off_w = ((off_digits + 1) as f32 * 7.0 + 12.0).ceil();
+        let line_w = ((line_digits + 1) as f32 * 7.6 + 14.0).ceil();
+        let off_w = ((off_digits + 1) as f32 * 7.4 + 14.0).ceil();
 
         let has_vbar = max_scroll_y(self.matches.len(), bounds.height) > 0.5;
         let vbar_rect = if has_vbar {
@@ -206,7 +291,7 @@ impl Widget<Message, Theme, iced::Renderer> for SearchResultsList<'_> {
             Size::new(400.0, self.height),
         );
         let state = tree.state.downcast_mut::<ResultsWidgetState>();
-        state.sync_and_clamp(self.matches, self.active_idx, size.height);
+        state.sync_and_clamp(self.matches, self.active_idx, size.height, self.font_pref);
         layout::Node::new(size)
     }
 
@@ -239,6 +324,7 @@ impl Widget<Message, Theme, iced::Renderer> for SearchResultsList<'_> {
                     let new_scroll = (state.scroll_y + dy).clamp(0.0, max_scroll);
                     if (new_scroll - state.scroll_y).abs() > 0.01 {
                         state.scroll_y = new_scroll;
+                        state.ensure_cache(self.matches, bounds.height, self.font_pref);
                         shell.request_redraw();
                     }
                     shell.capture_event();
@@ -258,15 +344,19 @@ impl Widget<Message, Theme, iced::Renderer> for SearchResultsList<'_> {
                     } else {
                         state.vbar_grab_offset = thumb.height * 0.5;
                         let travel = (vbar.height - thumb.height).max(1.0);
-                        let frac = ((pos.y - vbar.y - state.vbar_grab_offset) / travel).clamp(0.0, 1.0);
+                        let frac =
+                            ((pos.y - vbar.y - state.vbar_grab_offset) / travel).clamp(0.0, 1.0);
                         state.scroll_y = frac * max_scroll;
                     }
+                    state.ensure_cache(self.matches, bounds.height, self.font_pref);
                     shell.capture_event();
                     shell.request_redraw();
                     return;
                 }
 
-                if let Some(idx) = hit_test_row(pos.y - bounds.y, state.scroll_y, self.matches.len()) {
+                if let Some(idx) =
+                    hit_test_row(pos.y - bounds.y, state.scroll_y, self.matches.len())
+                {
                     shell.publish(Message::JumpToSearchMatch(idx));
                     shell.capture_event();
                 }
@@ -283,8 +373,10 @@ impl Widget<Message, Theme, iced::Renderer> for SearchResultsList<'_> {
                 {
                     let thumb = self.vbar_thumb(vbar, state.scroll_y);
                     let travel = (vbar.height - thumb.height).max(1.0);
-                    let frac = ((pos.y - vbar.y - state.vbar_grab_offset) / travel).clamp(0.0, 1.0);
+                    let frac =
+                        ((pos.y - vbar.y - state.vbar_grab_offset) / travel).clamp(0.0, 1.0);
                     state.scroll_y = frac * max_scroll;
+                    state.ensure_cache(self.matches, bounds.height, self.font_pref);
                     shell.capture_event();
                     shell.request_redraw();
                 } else if cursor.is_over(bounds) {
@@ -373,26 +465,25 @@ impl Widget<Message, Theme, iced::Renderer> for SearchResultsList<'_> {
             }
         });
 
-        let first_row = (state.scroll_y / ROW_H).floor().max(0.0) as usize;
-        let visible_rows = (bounds.height / ROW_H).ceil() as usize + 2;
-        let end_row = (first_row + visible_rows).min(self.matches.len());
-
         let text_y_offset = ((ROW_H - LINE_H) * 0.5).floor();
         let line_clip_base = Rectangle::new(
             Point::new(cols.line_x, bounds.y),
-            Size::new(cols.line_w, bounds.height),
+            Size::new(cols.line_w + 2.0, bounds.height),
         );
         let off_clip_base = Rectangle::new(
             Point::new(cols.off_x, bounds.y),
-            Size::new(cols.off_w, bounds.height),
+            Size::new(cols.off_w + 2.0, bounds.height),
         );
         let preview_clip_base = Rectangle::new(
             Point::new(cols.preview_x, bounds.y),
             Size::new(cols.preview_w, bounds.height),
         );
 
-        for idx in first_row..end_row {
-            let m = &self.matches[idx];
+        for cached in &state.cached_rows {
+            let idx = cached.idx;
+            let Some(m) = self.matches.get(idx) else {
+                continue;
+            };
             let row_y = bounds.y + idx as f32 * ROW_H - state.scroll_y;
             let row_rect = Rectangle::new(
                 Point::new(bounds.x + 2.0, row_y),
@@ -452,19 +543,17 @@ impl Widget<Message, Theme, iced::Renderer> for SearchResultsList<'_> {
             let text_y = row_y + text_y_offset;
 
             // Column 1: Right-aligned fixed-width Line Number (L1234)
-            if let Some(l_clip) = line_clip_base
-                .intersection(&row_clipped)
-            {
+            if let Some(l_clip) = line_clip_base.intersection(&row_clipped) {
                 renderer.fill_text(
                     Text {
                         content: format!("L{}", m.line_number),
-                        bounds: Size::new(cols.line_w, LINE_H),
+                        bounds: Size::new((cols.line_w * 2.0).max(64.0), LINE_H),
                         size: Pixels(META_FONT_SIZE),
                         line_height: text::LineHeight::Absolute(Pixels(LINE_H)),
                         font,
                         align_x: text::Alignment::Right,
                         align_y: iced::alignment::Vertical::Top,
-                        shaping: text::Shaping::Advanced,
+                        shaping: text::Shaping::Basic,
                         wrapping: text::Wrapping::None,
                     },
                     Point::new(cols.line_x + cols.line_w, text_y),
@@ -478,13 +567,13 @@ impl Widget<Message, Theme, iced::Renderer> for SearchResultsList<'_> {
                 renderer.fill_text(
                     Text {
                         content: format!("@{}", m.byte_offset),
-                        bounds: Size::new(cols.off_w, LINE_H),
+                        bounds: Size::new((cols.off_w * 2.0).max(64.0), LINE_H),
                         size: Pixels(META_FONT_SIZE),
                         line_height: text::LineHeight::Absolute(Pixels(LINE_H)),
                         font,
                         align_x: text::Alignment::Right,
                         align_y: iced::alignment::Vertical::Top,
-                        shaping: text::Shaping::Advanced,
+                        shaping: text::Shaping::Basic,
                         wrapping: text::Wrapping::None,
                     },
                     Point::new(cols.off_x + cols.off_w, text_y),
@@ -497,18 +586,6 @@ impl Widget<Message, Theme, iced::Renderer> for SearchResultsList<'_> {
             if cols.preview_w > 4.0
                 && let Some(p_clip) = preview_clip_base.intersection(&row_clipped)
             {
-                let para = GraphicsParagraph::with_text(Text {
-                    content: m.preview.as_str(),
-                    bounds: Size::new(f32::INFINITY, LINE_H),
-                    size: Pixels(FONT_SIZE),
-                    line_height: text::LineHeight::Absolute(Pixels(LINE_H)),
-                    font,
-                    align_x: text::Alignment::Left,
-                    align_y: iced::alignment::Vertical::Top,
-                    shaping: text::Shaping::Advanced,
-                    wrapping: text::Wrapping::None,
-                });
-
                 let hl_start = m.preview_match_start;
                 let hl_end = m.preview_match_end;
                 if hl_end > hl_start && hl_end <= m.preview.len() {
@@ -517,7 +594,9 @@ impl Widget<Message, Theme, iced::Renderer> for SearchResultsList<'_> {
                     } else {
                         p.match_bg
                     };
-                    for r in highlight_rects_in_paragraph(&para, hl_start, hl_end, LINE_H) {
+                    for r in
+                        highlight_rects_in_paragraph(&cached.paragraph, hl_start, hl_end, LINE_H)
+                    {
                         let quad_rect = Rectangle::new(
                             Point::new(cols.preview_x + r.x, text_y + r.y),
                             r.size(),
@@ -538,12 +617,14 @@ impl Widget<Message, Theme, iced::Renderer> for SearchResultsList<'_> {
                     }
                 }
 
-                renderer.fill_paragraph(
-                    &para,
-                    Point::new(cols.preview_x, text_y),
-                    p.text_primary,
-                    p_clip,
-                );
+                if !m.preview.is_empty() {
+                    renderer.fill_paragraph(
+                        &cached.paragraph,
+                        Point::new(cols.preview_x, text_y),
+                        p.text_primary,
+                        p_clip,
+                    );
+                }
             }
         }
 
@@ -560,12 +641,14 @@ impl Widget<Message, Theme, iced::Renderer> for SearchResultsList<'_> {
             );
             let thumb = self.vbar_thumb(vbar, state.scroll_y);
             if let Some(thumb_clip) = thumb.intersection(&visible_bounds) {
-                let active_thumb =
-                    state.dragging_vbar || cursor.is_over(vbar);
+                let active_thumb = state.dragging_vbar || cursor.is_over(vbar);
                 let thumb_color = if active_thumb {
                     p.text_muted
                 } else {
-                    Color { a: 0.55, ..p.text_muted }
+                    Color {
+                        a: 0.55,
+                        ..p.text_muted
+                    }
                 };
                 renderer.fill_quad(
                     Quad {
@@ -603,10 +686,41 @@ mod tests {
         let scrolled = scroll_to_keep_row_visible(0.0, 100, 144.0, max_s);
         let row_top = 100.0 * ROW_H;
         assert!(row_top >= scrolled && row_top + ROW_H <= scrolled + 144.0);
-        assert_eq!(hit_test_row(row_top - scrolled + 5.0, scrolled, 2000), Some(100));
+        assert_eq!(
+            hit_test_row(row_top - scrolled + 5.0, scrolled, 2000),
+            Some(100)
+        );
 
         // Scrolling back up to row 5 keeps row 5 inside viewport
         let scrolled_up = scroll_to_keep_row_visible(scrolled, 5, 144.0, max_s);
         assert!(5.0 * ROW_H >= scrolled_up && 6.0 * ROW_H <= scrolled_up + 144.0);
+
+        // Cached paragraphs stay strongly owned in ResultsWidgetState so iced_wgpu Weak handles stay alive
+        let matches = vec![
+            SearchMatch {
+                byte_offset: 0,
+                byte_len: 4,
+                line_number: 1,
+                preview: "hello 中文日志测试".into(),
+                preview_match_start: 6,
+                preview_match_end: 12,
+            },
+            SearchMatch {
+                byte_offset: 40,
+                byte_len: 5,
+                line_number: 2,
+                preview: "second line match".into(),
+                preview_match_start: 12,
+                preview_match_end: 17,
+            },
+        ];
+        let mut st = ResultsWidgetState::default();
+        st.sync_and_clamp(&matches, Some(0), 150.0, EditorFontPreference::AutoMonospace);
+        assert_eq!(st.cached_rows.len(), 2);
+        let weak = st.cached_rows[0].paragraph.downgrade();
+        assert!(weak.upgrade().is_some());
+        assert!(st.cached_rows[0].paragraph.min_bounds().width > 0.0);
+        let rects = highlight_rects_in_paragraph(&st.cached_rows[0].paragraph, 6, 12, LINE_H);
+        assert!(!rects.is_empty());
     }
 }
