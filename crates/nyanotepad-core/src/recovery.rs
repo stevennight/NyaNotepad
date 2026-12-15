@@ -105,6 +105,18 @@ impl WalWriter {
         })
     }
 
+    /// Reopen an existing valid WAL file in append mode (used after session restore
+    /// so subsequent edits append seamlessly after previously replayed frames).
+    pub fn open_append(path: impl AsRef<Path>, next_seq: u64) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let file = OpenOptions::new().append(true).open(&path)?;
+        Ok(Self {
+            path,
+            file,
+            next_seq: next_seq.max(1),
+        })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

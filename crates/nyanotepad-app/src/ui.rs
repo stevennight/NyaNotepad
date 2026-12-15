@@ -404,7 +404,9 @@ fn compact_toolbar(state: &AppState, p: Palette) -> Element<'_, Message> {
 }
 
 fn find_replace_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
-    let match_info = if state.find_query.is_empty() {
+    let match_info = if state.is_searching {
+        "搜索中…".into()
+    } else if state.find_query.is_empty() {
         String::new()
     } else if state.find_matches.is_empty() {
         "无匹配".into()
@@ -1499,9 +1501,19 @@ fn status_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
         ""
     };
 
+    let bg_tag = if state.is_saving {
+        " · 保存中…"
+    } else if state.is_searching || state.is_folder_searching {
+        " · 搜索中…"
+    } else if state.any_tab_indexing() {
+        " · 后台索引中…"
+    } else {
+        ""
+    };
+
     container(
         row![
-            text(format!("{cursor_info}{mode_text} · {size_text}{portable_tag}"))
+            text(format!("{cursor_info}{mode_text} · {size_text}{portable_tag}{bg_tag}"))
                 .size(11.5)
                 .color(p.text_muted),
             Space::new().width(Fill),

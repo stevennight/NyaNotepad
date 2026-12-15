@@ -1,5 +1,6 @@
 mod editor_widget;
 mod icons;
+mod jobs;
 mod state;
 mod theme;
 mod ui;
@@ -25,14 +26,14 @@ fn subscription(state: &AppState) -> Subscription<Message> {
     } else {
         event::listen_with(filter_event)
     };
+
+    let mut subs = vec![events];
     if state.any_tail_active() {
-        Subscription::batch([
-            events,
-            time::every(Duration::from_millis(800)).map(|_| Message::TailTick),
-        ])
-    } else {
-        events
+        subs.push(time::every(Duration::from_millis(700)).map(|_| Message::ExternalWatchTick));
+    } else if state.has_disk_tabs() {
+        subs.push(time::every(Duration::from_millis(1600)).map(|_| Message::ExternalWatchTick));
     }
+    Subscription::batch(subs)
 }
 
 fn filter_event(ev: Event, status: event::Status, win_id: window::Id) -> Option<Message> {
@@ -160,7 +161,9 @@ impl AppState {
     }
 
     pub fn boot() -> (Self, Task<Message>) {
-        let state = Self::new_and_restore();
-        (state, iced::widget::operation::focus(state::primary_editor_id()))
+        let mut state = Self::new_and_restore();
+        let mut tasks = vec![iced::widget::operation::focus(state::primary_editor_id())];
+        tasks.push(state.schedule_missing_line_indexes());
+        (state, Task::batch(tasks))
     }
 }

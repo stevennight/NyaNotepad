@@ -1,0 +1,183 @@
+use iced::Task;
+use nyanotepad_core::buffer::BufferSnapshot;
+use nyanotepad_core::encoding::TextEncoding;
+use nyanotepad_core::index::LineIndex;
+use nyanotepad_core::io::write_snapshot_to_temp;
+use nyanotepad_core::search::{
+    FolderSearchReport, SearchOptions, SearchReport, TreeEntry, list_workspace_tree,
+    search_directory_cancellable, search_snapshot,
+};
+use nyanotepad_core::source::{FileFingerprint, PagedFileSource};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+/// Run CPU/IO-bound work on a dedicated OS thread without blocking Iced's UI event loop.
+pub fn spawn_blocking_task<T, M>(
+    work: impl FnOnce() -> T + Send + 'static,
+    map: impl FnOnce(T) -> M + Send + 'static,
+) -> Task<M>
+where
+    T: Send + 'static,
+    M: Send + 'static,
+{
+    Task::perform(
+        async move {
+            let (tx, rx) = iced::futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(work());
+            });
+            rx.await
+        },
+        move |res| match res {
+            Ok(v) => map(v),
+            Err(_) => unreachable!("background worker thread panicked before sending result"),
+        },
+    )
+}
+
+pub fn pick_file_async<M: Send + 'static>(map: impl FnOnce(Option<PathBuf>) -> M + Send + 'static) -> Task<M> {
+    Task::perform(
+        async move {
+            rfd::AsyncFileDialog::new()
+                .pick_file()
+                .await
+                .map(|h| h.path().to_path_buf())
+        },
+        map,
+    )
+}
+
+pub fn pick_folder_async<M: Send + 'static>(map: impl FnOnce(Option<PathBuf>) -> M + Send + 'static) -> Task<M> {
+    Task::perform(
+        async move {
+            rfd::AsyncFileDialog::new()
+                .pick_folder()
+                .await
+                .map(|h| h.path().to_path_buf())
+        },
+        map,
+    )
+}
+
+pub fn save_file_dialog_async<M: Send + 'static>(
+    suggested_name: String,
+    map: impl FnOnce(Option<PathBuf>) -> M + Send + 'static,
+) -> Task<M> {
+    Task::perform(
+        async move {
+            rfd::AsyncFileDialog::new()
+                .set_file_name(&suggested_name)
+                .save_file()
+                .await
+                .map(|h| h.path().to_path_buf())
+        },
+        map,
+    )
+}
+
+pub fn build_line_index_async<M: Send + 'static>(
+    source: Arc<PagedFileSource>,
+    encoding: TextEncoding,
+    map: impl FnOnce(Result<LineIndex, String>) -> M + Send + 'static,
+) -> Task<M> {
+    spawn_blocking_task(
+        move || {
+            LineIndex::build_full_with_encoding(&source, encoding, None, None)
+                .map_err(|e| e.to_string())
+        },
+        map,
+    )
+}
+
+pub fn search_snapshot_async<M: Send + 'static>(
+    snapshot: BufferSnapshot,
+    opts: SearchOptions,
+    cancel: Arc<AtomicBool>,
+    map: impl FnOnce(f64, Result<SearchReport, String>) -> M + Send + 'static,
+) -> Task<M> {
+    spawn_blocking_task(
+        move || {
+            let t0 = Instant::now();
+            let res = search_snapshot(&snapshot, &opts, Some(&cancel));
+            (t0.elapsed().as_secs_f64() * 1000.0, res)
+        },
+        move |(ms, res)| map(ms, res),
+    )
+}
+
+pub fn search_directory_async<M: Send + 'static>(
+    root: PathBuf,
+    opts: SearchOptions,
+    cancel: Arc<AtomicBool>,
+    map: impl FnOnce(f64, Result<FolderSearchReport, String>) -> M + Send + 'static,
+) -> Task<M> {
+    spawn_blocking_task(
+        move || {
+            let t0 = Instant::now();
+            let res = search_directory_cancellable(&root, &opts, Some(&cancel));
+            (t0.elapsed().as_secs_f64() * 1000.0, res)
+        },
+        move |(ms, res)| map(ms, res),
+    )
+}
+
+pub fn scan_workspace_tree_async<M: Send + 'static>(
+    root: PathBuf,
+    map: impl FnOnce(PathBuf, Result<Vec<TreeEntry>, String>) -> M + Send + 'static,
+) -> Task<M> {
+    spawn_blocking_task(
+        move || {
+            let res = list_workspace_tree(&root, 4, 800).map_err(|e| e.to_string());
+            (root, res)
+        },
+        move |(root, res)| map(root, res),
+    )
+}
+
+pub fn write_save_temp_async<M: Send + 'static>(
+    snapshot: BufferSnapshot,
+    target: PathBuf,
+    map: impl FnOnce(Result<(PathBuf, u64), String>) -> M + Send + 'static,
+) -> Task<M> {
+    spawn_blocking_task(
+        move || write_snapshot_to_temp(&snapshot, &target).map_err(|e| e.to_string()),
+        map,
+    )
+}
+
+/// Non-blocking check over open file tabs: inspects fast OS metadata first, then verifies
+/// BLAKE3 sample fingerprint only when size/mtime changed. Returns IDs of tabs changed on disk.
+pub fn probe_external_changes_async<M: Send + 'static>(
+    targets: Vec<(String, PathBuf, FileFingerprint)>,
+    map: impl FnOnce(Vec<String>) -> M + Send + 'static,
+) -> Task<M> {
+    spawn_blocking_task(
+        move || {
+            let mut changed = Vec::new();
+            for (tab_id, path, orig_fp) in targets {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                let len = meta.len();
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as i128)
+                    .unwrap_or(0);
+                if len == orig_fp.size && mtime_ns == orig_fp.mtime_ns {
+                    continue;
+                }
+                if let Ok(fresh) = nyanotepad_core::source::compute_fingerprint_for_path(&path)
+                    && fresh != orig_fp
+                {
+                    changed.push(tab_id);
+                }
+            }
+            changed
+        },
+        map,
+    )
+}

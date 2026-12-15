@@ -1,7 +1,9 @@
 use crate::editor_widget::{ClickKind, EditorCommand, EditorPaneState, MoveKind};
+use crate::jobs;
 use iced::widget::{Id, markdown, operation};
 use iced::{Task, window};
 use nyanotepad_core::Document;
+use nyanotepad_core::buffer::EditOp;
 use nyanotepad_core::checkpoint::{
     CheckpointEntry, create_checkpoint, document_key, list_checkpoints, load_checkpoint_bytes,
 };
@@ -9,26 +11,31 @@ use nyanotepad_core::diff::{
     LargeFileDiffReport, TextDiffReport, diff_large_files_chunked, diff_lines,
 };
 use nyanotepad_core::encoding::{LineEnding, TextEncoding};
+use nyanotepad_core::index::LineIndex;
 use nyanotepad_core::markdown::{
     MarkdownHeading, extract_markdown_outline, is_markdown_extension,
 };
 use nyanotepad_core::paths::DataPaths;
+use nyanotepad_core::recovery::{WalWriter, replay_wal};
 use nyanotepad_core::search::{
-    FolderSearchHit, SearchMatch, SearchOptions, TreeEntry, list_workspace_tree,
-    replace_all_in_document, search_directory, search_document,
+    FolderSearchHit, FolderSearchReport, SearchMatch, SearchOptions, SearchReport, TreeEntry,
+    replace_all_in_document, search_document,
 };
 use nyanotepad_core::session::{
     AppConfig, EditorFontPreference, SessionSnapshot, SessionTabRecord, ThemePreference,
-    read_draft_file, remove_draft_file, write_draft_file,
+    read_draft_file, remove_draft_file,
 };
 use nyanotepad_core::source::PagedFileSource;
 use nyanotepad_core::text_tools::{TextTransform, apply_transform};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Soft limit for full-text in-memory helpers (Markdown preview, text tools, line-by-line text diff).
-/// Files above this threshold remain 100% editable in O(1) virtual viewport with bounded memory.
 pub const FULL_TEXT_TOOL_LIMIT: usize = 8 * 1024 * 1024;
+/// Above 2 MiB, in-file search runs asynchronously on a background worker thread.
+const ASYNC_SEARCH_THRESHOLD: u64 = 2 * 1024 * 1024;
 
 pub fn primary_editor_id() -> Id {
     Id::new("primary_virtual_editor")
@@ -44,6 +51,13 @@ pub enum PaneTarget {
     Split,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderPickPurpose {
+    OpenWorkspace,
+    OpenFolderSearch,
+    CustomDataDir,
+}
+
 pub struct DocumentTab {
     pub id: String,
     pub title: String,
@@ -54,6 +68,17 @@ pub struct DocumentTab {
     pub tail_mode: bool,
     pub draft_file: Option<String>,
     pub wal_file: Option<String>,
+    pub wal_writer: Option<WalWriter>,
+    pub indexing: bool,
+}
+
+fn doc_id_bytes(tab_id: &str) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let raw = tab_id.as_bytes();
+    for (i, &b) in raw.iter().enumerate() {
+        out[i % 16] ^= b.wrapping_add((i as u8).wrapping_mul(31));
+    }
+    out
 }
 
 impl DocumentTab {
@@ -73,17 +98,56 @@ impl DocumentTab {
         self.doc.total_bytes() > FULL_TEXT_TOOL_LIMIT as u64
     }
 
+    /// Incrementally append `EditOp`s to this tab's CRC32 WAL journal (microseconds, O(edit_size),
+    /// works identically for 10 KB drafts AND 2 GiB files without copying the file!).
+    pub fn record_wal_ops(&mut self, paths: &DataPaths, ops: &[EditOp]) {
+        if ops.is_empty() {
+            return;
+        }
+        if self.wal_writer.is_none() {
+            let filename = self
+                .wal_file
+                .get_or_insert_with(|| format!("{}.wal", self.id))
+                .clone();
+            let wal_path = paths.wal_dir().join(&filename);
+            let fp = self
+                .doc
+                .buffer()
+                .original_source()
+                .map(|s| s.fingerprint());
+            if let Ok(writer) = WalWriter::create(&wal_path, doc_id_bytes(&self.id), fp) {
+                self.wal_writer = Some(writer);
+            }
+        }
+        if let Some(writer) = &mut self.wal_writer {
+            let _ = writer.append_ops(ops);
+        }
+    }
+
+    /// Clear WAL journal once saved cleanly or undone back to clean state.
+    pub fn clear_wal(&mut self, paths: &DataPaths) {
+        if let Some(mut writer) = self.wal_writer.take() {
+            let _ = writer.append_clean_save_marker();
+        }
+        if let Some(wf) = self.wal_file.take() {
+            remove_draft_file(paths, &wf);
+        }
+        if let Some(df) = self.draft_file.take() {
+            remove_draft_file(paths, &df);
+        }
+    }
+
     /// Jump cursor and viewport to a 1-based line number in O(log C + local scan) for ANY file size.
     pub fn jump_to_line(&mut self, line_1based: u64) -> Result<(), String> {
         let target_0 = line_1based.saturating_sub(1);
-        let off = self
+        let (off, resolved_line, _) = self
             .doc
-            .byte_offset_of_line(line_1based.max(1))
+            .byte_offset_of_line_fast(target_0)
             .map_err(|e| e.to_string())?;
         self.pane.cursor_byte = off;
         self.pane.anchor_byte = None;
         self.pane.preferred_col = None;
-        self.pane.center_on_line(&self.doc, target_0);
+        self.pane.center_on_line(&self.doc, resolved_line);
         Ok(())
     }
 
@@ -141,12 +205,30 @@ pub enum Message {
     CancelModal,
 
     OpenFileDialog,
+    FilePicked(Option<PathBuf>),
     OpenFolderDialog,
+    FolderPicked(FolderPickPurpose, Option<PathBuf>),
+    WorkspaceTreeLoaded(PathBuf, Result<Vec<TreeEntry>, String>),
     OpenPath(PathBuf),
     FileHovered(PathBuf),
     FilesHoveredLeft,
     SaveActive,
     SaveAsActive,
+    SaveTargetPicked {
+        tab_id: String,
+        path: Option<PathBuf>,
+        close_after_save: bool,
+    },
+    AsyncSaveTempReady {
+        tab_id: String,
+        target: PathBuf,
+        expected_rev: u64,
+        close_after_save: bool,
+        result: Result<(PathBuf, u64), String>,
+    },
+
+    // Background SIMD LineIndex completion
+    LineIndexReady(String, Result<LineIndex, String>),
 
     // Unified VirtualCodeEditor commands
     EditorCmd(PaneTarget, EditorCommand),
@@ -159,7 +241,7 @@ pub enum Message {
     SubmitGotoLine,
     JumpToLine(u64),
 
-    // Find & Replace
+    // Find & Replace (sync small + async large)
     OpenFindBar(bool),
     CloseFindBar,
     FindQueryChanged(String),
@@ -168,6 +250,12 @@ pub enum Message {
     ToggleFindRegex,
     ToggleFindWholeWord,
     RunFindInActive,
+    FindCompleted {
+        job_id: u64,
+        jump_to_first: bool,
+        elapsed_ms: f64,
+        result: Result<SearchReport, String>,
+    },
     FindNextMatch,
     FindPrevMatch,
     ReplaceCurrentMatch,
@@ -176,15 +264,20 @@ pub enum Message {
     DuplicateCurrentLine,
     DeleteCurrentLine,
 
-    // Sidebar & Folder Search
+    // Sidebar & Async Folder Search
     ToggleSidebar,
     SwitchSidebarMode(SidebarMode),
     OpenFolderSearch,
     FolderSearchQueryChanged(String),
     RunFolderSearch,
+    FolderSearchCompleted {
+        job_id: u64,
+        elapsed_ms: f64,
+        result: Result<FolderSearchReport, String>,
+    },
     OpenFolderHit(PathBuf, u64, usize),
 
-    // Split View (True Editable Dual Pane!)
+    // Split View (True Editable Dual Pane)
     ToggleSplitView,
     SelectSplitTab(usize),
 
@@ -202,7 +295,6 @@ pub enum Message {
     CompareWithCheckpoint(usize),
     RestoreCheckpoint(usize),
     ToggleTailMode,
-    TailTick,
 
     // Markdown, Settings, Font & Tab preferences
     ToggleMarkdownPreview,
@@ -215,9 +307,11 @@ pub enum Message {
     PickCustomDataDir,
     ResetCustomDataDir,
 
-    // External file changes
+    // Live External File Watcher
     WindowFocused,
     CheckExternalChanges,
+    ExternalWatchTick,
+    ExternalChangesDetected(Vec<String>),
     ReloadExternalActive,
     DismissExternalBanner,
 
@@ -352,9 +446,19 @@ pub struct AppState {
     pub untitled_counter: usize,
     pub status_toast: String,
 
-    // Typing coalescing for clean word-level Undo
+    // Typing coalescing
     last_edit_at: Option<Instant>,
     edit_burst_id: u64,
+
+    // Async job coordination
+    pub is_searching: bool,
+    pub is_folder_searching: bool,
+    pub is_saving: bool,
+    watch_in_flight: bool,
+    search_job_id: u64,
+    search_cancel: Arc<AtomicBool>,
+    folder_search_job_id: u64,
+    folder_search_cancel: Arc<AtomicBool>,
 
     // Find & Replace state
     pub show_find_bar: bool,
@@ -396,7 +500,10 @@ pub struct AppState {
 
 impl AppState {
     pub fn new_and_restore() -> Self {
-        let paths = DataPaths::resolve(None, None);
+        Self::new_with_paths(DataPaths::resolve(None, None), true)
+    }
+
+    pub fn new_with_paths(paths: DataPaths, read_cli: bool) -> Self {
         let _ = paths.ensure_dirs();
         let config = AppConfig::load(&paths);
 
@@ -412,6 +519,14 @@ impl AppState {
             status_toast: "已保护 ✓".into(),
             last_edit_at: None,
             edit_burst_id: 1,
+            is_searching: false,
+            is_folder_searching: false,
+            is_saving: false,
+            watch_in_flight: false,
+            search_job_id: 0,
+            search_cancel: Arc::new(AtomicBool::new(false)),
+            folder_search_job_id: 0,
+            folder_search_cancel: Arc::new(AtomicBool::new(false)),
             show_find_bar: false,
             show_replace_row: false,
             find_query: String::new(),
@@ -447,12 +562,19 @@ impl AppState {
 
         app.restore_session();
 
-        let cli_args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
-        for arg in cli_args {
-            if arg.is_dir() {
-                app.open_folder(arg);
-            } else if arg.is_file() {
-                app.open_path(arg);
+        if read_cli {
+            let cli_args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+            for arg in cli_args {
+                if arg.is_dir() {
+                    app.workspace_root = Some(arg.clone());
+                    if let Ok(tree) = nyanotepad_core::search::list_workspace_tree(&arg, 4, 800) {
+                        app.workspace_tree = tree;
+                        app.show_sidebar = true;
+                        app.sidebar_mode = SidebarMode::Files;
+                    }
+                } else if arg.is_file() {
+                    let _ = app.open_path(arg);
+                }
             }
         }
 
@@ -495,6 +617,49 @@ impl AppState {
 
     pub fn any_tail_active(&self) -> bool {
         self.tabs.iter().any(|t| t.tail_mode)
+    }
+
+    pub fn has_disk_tabs(&self) -> bool {
+        self.tabs.iter().any(|t| t.doc.path().is_some())
+    }
+
+    pub fn any_tab_indexing(&self) -> bool {
+        self.tabs.iter().any(|t| t.indexing)
+    }
+
+    /// Launch background SIMD full-file `LineIndex` tasks for any unindexed tabs (> 512 KiB).
+    pub fn schedule_missing_line_indexes(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for tab in &mut self.tabs {
+            if !tab.doc.is_indexed()
+                && !tab.indexing
+                && let Some(src) = tab.doc.buffer().original_source().cloned()
+            {
+                tab.indexing = true;
+                let tab_id = tab.id.clone();
+                let enc = tab.doc.encoding();
+                tasks.push(jobs::build_line_index_async(src, enc, move |res| {
+                    Message::LineIndexReady(tab_id, res)
+                }));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn schedule_line_index_for_tab(&mut self, idx: usize) -> Task<Message> {
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return Task::none();
+        };
+        if tab.doc.is_indexed() || tab.indexing {
+            return Task::none();
+        }
+        let Some(src) = tab.doc.buffer().original_source().cloned() else {
+            return Task::none();
+        };
+        tab.indexing = true;
+        let tab_id = tab.id.clone();
+        let enc = tab.doc.encoding();
+        jobs::build_line_index_async(src, enc, move |res| Message::LineIndexReady(tab_id, res))
     }
 
     fn active_doc_key(&self) -> Option<String> {
@@ -542,35 +707,26 @@ impl AppState {
             tail_mode: false,
             draft_file: None,
             wal_file: None,
+            wal_writer: None,
+            indexing: false,
         };
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.active_pane = PaneTarget::Primary;
     }
 
-    fn open_folder(&mut self, dir: PathBuf) {
+    fn open_folder_async(&mut self, dir: PathBuf) -> Task<Message> {
         if !dir.is_dir() {
-            return;
+            return Task::none();
         }
-        match list_workspace_tree(&dir, 4, 800) {
-            Ok(tree) => {
-                self.workspace_tree = tree;
-                self.workspace_root = Some(dir);
-                self.show_sidebar = true;
-                self.sidebar_mode = SidebarMode::Files;
-                self.status_toast = format!("已打开工作区 ({} 项)", self.workspace_tree.len());
-            }
-            Err(e) => {
-                self.status_toast = format!("打开文件夹失败: {e}");
-            }
-        }
+        self.status_toast = "正在扫描工作区目录…".into();
+        jobs::scan_workspace_tree_async(dir, Message::WorkspaceTreeLoaded)
     }
 
-    fn open_path(&mut self, path: PathBuf) {
+    fn open_path(&mut self, path: PathBuf) -> Task<Message> {
         self.hovered_file = None;
         if path.is_dir() {
-            self.open_folder(path);
-            return;
+            return self.open_folder_async(path);
         }
 
         if let Some(idx) = self
@@ -580,7 +736,7 @@ impl AppState {
         {
             self.active_tab = idx;
             self.active_pane = PaneTarget::Primary;
-            return;
+            return operation::focus(primary_editor_id());
         }
 
         let t0 = Instant::now();
@@ -607,20 +763,22 @@ impl AppState {
                     tail_mode: false,
                     draft_file: None,
                     wal_file: None,
+                    wal_writer: None,
+                    indexing: false,
                 };
 
-                if self.tabs.len() == 1
+                let new_idx = if self.tabs.len() == 1
                     && self.tabs[0].doc.path().is_none()
                     && !self.tabs[0].dirty
                     && self.tabs[0].doc.total_bytes() == 0
                 {
                     self.tabs[0] = tab;
-                    self.active_tab = 0;
+                    0
                 } else {
                     self.tabs.push(tab);
-                    self.active_tab = self.tabs.len() - 1;
-                }
-
+                    self.tabs.len() - 1
+                };
+                self.active_tab = new_idx;
                 self.active_pane = PaneTarget::Primary;
                 self.find_matches.clear();
                 self.find_current_idx = None;
@@ -628,34 +786,41 @@ impl AppState {
                 self.refresh_markdown_views();
                 self.status_toast = format!("打开耗时 {open_ms:.2} ms | 已保护 ✓");
                 self.persist_session();
+
+                let idx_task = self.schedule_line_index_for_tab(new_idx);
+                Task::batch([operation::focus(primary_editor_id()), idx_task])
             }
             Err(e) => {
                 self.status_toast = format!("打开失败: {e}");
+                Task::none()
             }
         }
     }
 
-    fn save_tab(&mut self, idx: usize, force_dialog: bool) -> bool {
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return false;
+    fn begin_save_tab(&mut self, idx: usize, force_dialog: bool, close_after_save: bool) -> Task<Message> {
+        let Some(tab) = self.tabs.get(idx) else {
+            return Task::none();
         };
-
-        let target = if !force_dialog {
-            tab.doc.path().map(PathBuf::from)
-        } else {
-            None
+        let tab_id = tab.id.clone();
+        if !force_dialog
+            && let Some(path) = tab.doc.path().map(PathBuf::from)
+        {
+            return self.launch_async_save(idx, path, close_after_save);
         }
-        .or_else(|| {
-            rfd::FileDialog::new()
-                .set_file_name(&tab.title)
-                .save_file()
-        });
+        let suggested = tab.title.clone();
+        jobs::save_file_dialog_async(suggested, move |path| Message::SaveTargetPicked {
+            tab_id,
+            path,
+            close_after_save,
+        })
+    }
 
-        let Some(target) = target else {
-            return false;
+    fn launch_async_save(&mut self, idx: usize, target: PathBuf, close_after_save: bool) -> Task<Message> {
+        let Some(tab) = self.tabs.get(idx) else {
+            return Task::none();
         };
 
-        // Lightweight auto-checkpoint before save for normal-sized files (<= 8 MiB)
+        // Lightweight auto-checkpoint for normal-sized files
         if !tab.is_large_file()
             && let Ok(Some(text)) = tab.doc.read_all_for_display(FULL_TEXT_TOOL_LIMIT)
         {
@@ -663,31 +828,34 @@ impl AppState {
             let _ = create_checkpoint(&self.paths, &key, "保存前自动存档", false, text.as_bytes());
         }
 
-        match tab.doc.save_as(&target) {
-            Ok(bytes) => {
-                tab.title = target
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("已保存")
-                    .to_string();
-                tab.dirty = false;
-                tab.external_change_pending = false;
-                tab.pane.clamp_to_doc(&tab.doc);
-                if let Some(df) = tab.draft_file.take() {
-                    remove_draft_file(&self.paths, &df);
-                }
-                if let Some(wf) = tab.wal_file.take() {
-                    remove_draft_file(&self.paths, &wf);
-                }
-                self.status_toast = format!("已安全保存 ({bytes} B) ✓");
-                self.refresh_checkpoints();
-                self.persist_session();
-                true
-            }
-            Err(e) => {
-                self.status_toast = format!("保存失败: {e}");
-                false
-            }
+        let snap = tab.doc.snapshot();
+        let expected_rev = tab.doc.revision();
+        let tab_id = tab.id.clone();
+        self.is_saving = true;
+        self.status_toast = "正在安全保存…".into();
+
+        let target_clone = target.clone();
+        jobs::write_save_temp_async(snap, target, move |result| Message::AsyncSaveTempReady {
+            tab_id,
+            target: target_clone,
+            expected_rev,
+            close_after_save,
+            result,
+        })
+    }
+
+    /// Synchronous save used only for explicit `ConfirmExitSaveAll` right before closing the window.
+    fn save_tab_sync_for_exit(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        let Some(target) = tab.doc.path().map(PathBuf::from) else {
+            return;
+        };
+        if tab.doc.save_as(&target).is_ok() {
+            tab.dirty = false;
+            tab.external_change_pending = false;
+            tab.clear_wal(&self.paths);
         }
     }
 
@@ -695,13 +863,8 @@ impl AppState {
         if idx >= self.tabs.len() {
             return;
         }
-        let removed = self.tabs.remove(idx);
-        if let Some(df) = removed.draft_file {
-            remove_draft_file(&self.paths, &df);
-        }
-        if let Some(wf) = removed.wal_file {
-            remove_draft_file(&self.paths, &wf);
-        }
+        let mut removed = self.tabs.remove(idx);
+        removed.clear_wal(&self.paths);
         if self.tabs.is_empty() {
             self.create_untitled_tab();
             self.split_tab = None;
@@ -724,18 +887,9 @@ impl AppState {
     pub fn persist_session(&mut self) {
         let mut records = Vec::with_capacity(self.tabs.len());
         for tab in &mut self.tabs {
-            // Flush draft for small dirty files (Step 5 replaces this with incremental CRC32 WAL for all sizes!)
-            if tab.dirty && !tab.is_large_file()
-                && let Ok(raw) = tab
-                    .doc
-                    .buffer()
-                    .read_range(0, tab.doc.total_bytes() as usize)
-            {
-                let filename = tab
-                    .draft_file
-                    .get_or_insert_with(|| format!("{}.draft", tab.id))
-                    .clone();
-                let _ = write_draft_file(&self.paths, &filename, &raw);
+            // Ensure WAL is synced to disk if open (O(1) flush of tiny incremental frames!)
+            if let Some(writer) = &tab.wal_writer {
+                let _ = writer.sync();
             }
 
             let total_lines = tab.doc.estimated_total_lines().max(1);
@@ -788,13 +942,39 @@ impl AppState {
                 d
             };
 
-            if rec.dirty
+            let mut dirty = rec.dirty;
+            let mut external_change_pending = false;
+            let mut wal_writer = None;
+
+            // 1. Preferred: Replay incremental CRC32 WAL (works identically for small AND 2GB+ files!)
+            if let Some(wf) = &rec.wal_file {
+                let wal_path = self.paths.wal_dir().join(wf);
+                if wal_path.exists() {
+                    let cur_fp = doc
+                        .buffer()
+                        .original_source()
+                        .map(|s| s.fingerprint().clone());
+                    if let Ok(report) = replay_wal(&wal_path, doc.buffer_mut(), cur_fp.as_ref()) {
+                        dirty = !report.clean_after_replay;
+                        if report.fingerprint_matched == Some(false) {
+                            external_change_pending = true;
+                        }
+                        if dirty {
+                            wal_writer =
+                                WalWriter::open_append(&wal_path, report.frames_applied as u64 + 1)
+                                    .ok();
+                        }
+                    }
+                }
+            } else if rec.dirty
                 && let Some(df) = &rec.draft_file
                 && let Ok(bytes) = read_draft_file(&self.paths, df)
             {
+                // 2. Backwards-compatible legacy `.draft` restore
                 let cur_len = doc.total_bytes();
                 let _ = doc.buffer_mut().apply_group(&[(0, cur_len, bytes)], 0, 0, None);
                 doc.buffer_mut().set_dirty(true);
+                dirty = true;
             }
 
             let mut pane = EditorPaneState {
@@ -814,11 +994,13 @@ impl AppState {
                 title: rec.title,
                 doc,
                 pane,
-                dirty: rec.dirty,
-                external_change_pending: false,
+                dirty,
+                external_change_pending,
                 tail_mode: false,
                 draft_file: rec.draft_file,
                 wal_file: rec.wal_file,
+                wal_writer,
+                indexing: false,
             });
         }
 
@@ -839,23 +1021,59 @@ impl AppState {
         }
     }
 
-    fn run_find_in_active(&mut self, jump_to_first: bool) {
+    fn start_find_in_active(&mut self, jump_to_first: bool) -> Task<Message> {
         let opts = self.current_search_options();
         if opts.query.is_empty() {
+            self.search_cancel.store(true, Ordering::Relaxed);
+            self.is_searching = false;
             self.find_matches.clear();
             self.find_current_idx = None;
             self.find_truncated = false;
-            return;
+            return Task::none();
         }
-        let t0 = Instant::now();
         let tab_idx = self.focused_tab_index();
         let Some(tab) = self.tabs.get(tab_idx) else {
-            return;
+            return Task::none();
         };
 
-        match search_document(&tab.doc, &opts) {
+        // Small files (<= 2 MiB): instant synchronous search (< 1 ms)
+        if tab.doc.total_bytes() <= ASYNC_SEARCH_THRESHOLD {
+            let t0 = Instant::now();
+            let res = search_document(&tab.doc, &opts);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.apply_find_report(jump_to_first, ms, res);
+            return Task::none();
+        }
+
+        // Large files (> 2 MiB): cancellable background streaming search over O(1) BufferSnapshot!
+        self.search_cancel.store(true, Ordering::Relaxed);
+        self.search_job_id = self.search_job_id.wrapping_add(1);
+        let job_id = self.search_job_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_cancel = cancel.clone();
+        self.is_searching = true;
+        self.status_toast = "后台流式搜索中…".into();
+
+        let snap = tab.doc.snapshot();
+        jobs::search_snapshot_async(snap, opts, cancel, move |elapsed_ms, result| {
+            Message::FindCompleted {
+                job_id,
+                jump_to_first,
+                elapsed_ms,
+                result,
+            }
+        })
+    }
+
+    fn apply_find_report(
+        &mut self,
+        jump_to_first: bool,
+        elapsed_ms: f64,
+        res: Result<SearchReport, String>,
+    ) {
+        self.is_searching = false;
+        match res {
             Ok(report) => {
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.find_matches = report.matches;
                 self.find_truncated = report.truncated;
                 self.find_current_idx = if self.find_matches.is_empty() {
@@ -868,7 +1086,7 @@ impl AppState {
                     "找到 {}{} 处匹配 ({:.1} ms)",
                     self.find_matches.len(),
                     suffix,
-                    ms
+                    elapsed_ms
                 );
                 if jump_to_first && self.find_current_idx.is_some() {
                     let _ = self.update(Message::JumpToSearchMatch(0));
@@ -882,44 +1100,42 @@ impl AppState {
         }
     }
 
-    fn replace_current_match(&mut self) {
+    fn replace_current_match(&mut self) -> Task<Message> {
         if self.find_query.is_empty() {
-            return;
+            return Task::none();
         }
         if self.find_matches.is_empty() {
-            self.run_find_in_active(true);
-            return;
+            return self.start_find_in_active(true);
         }
         let idx = self.find_current_idx.unwrap_or(0);
         let Some(m) = self.find_matches.get(idx).cloned() else {
-            return;
+            return Task::none();
         };
         let replacement = self.replace_text.clone();
         let tab_idx = self.focused_tab_index();
         let Some(tab) = self.tabs.get_mut(tab_idx) else {
-            return;
+            return Task::none();
         };
         let end = (m.byte_offset + m.byte_len as u64).min(tab.doc.total_bytes());
         match tab
             .doc
             .apply_text_edit(m.byte_offset, end, &replacement, tab.pane.cursor_byte, None)
         {
-            Ok((new_cur, _)) => {
+            Ok((new_cur, ops)) => {
                 tab.dirty = tab.doc.is_dirty();
+                tab.record_wal_ops(&self.paths, &ops);
                 tab.pane.cursor_byte = new_cur;
                 tab.pane.anchor_byte = None;
-                tab.pane.ensure_cursor_visible(&tab.doc, self.config.font_size, self.config.word_wrap);
-                self.run_find_in_active(false);
-                if !self.find_matches.is_empty() {
-                    let next_idx = idx.min(self.find_matches.len() - 1);
-                    let _ = self.update(Message::JumpToSearchMatch(next_idx));
-                }
+                tab.pane
+                    .ensure_cursor_visible(&tab.doc, self.config.font_size, self.config.word_wrap);
                 self.status_toast = "已替换当前匹配 ✓".into();
+                return self.start_find_in_active(false);
             }
             Err(e) => {
                 self.status_toast = format!("替换失败: {e}");
             }
         }
+        Task::none()
     }
 
     fn run_replace_all_in_active(&mut self) {
@@ -930,9 +1146,10 @@ impl AppState {
             return;
         };
         match replace_all_in_document(&mut tab.doc, &opts, &replacement) {
-            Ok((count, _)) => {
+            Ok((count, ops)) => {
                 if count > 0 {
                     tab.dirty = tab.doc.is_dirty();
+                    tab.record_wal_ops(&self.paths, &ops);
                     tab.pane.clamp_to_doc(&tab.doc);
                     self.find_matches.clear();
                     self.find_current_idx = None;
@@ -961,13 +1178,21 @@ impl AppState {
         };
         match apply_transform(&text, tool) {
             Ok(transformed) => {
-                if let Err(e) = tab.doc.replace_all_from_editor_text(&transformed) {
-                    self.status_toast = format!("编码检查失败: {e}");
-                    return;
+                let total = tab.doc.total_bytes();
+                let start = tab.doc.content_start_byte();
+                match tab
+                    .doc
+                    .apply_text_edit(start, total, &transformed, tab.pane.cursor_byte, None)
+                {
+                    Ok((new_cur, ops)) => {
+                        tab.dirty = tab.doc.is_dirty();
+                        tab.record_wal_ops(&self.paths, &ops);
+                        tab.pane.cursor_byte = new_cur;
+                        tab.pane.clamp_to_doc(&tab.doc);
+                        self.status_toast = "文本工具处理完成 ✓（可 Cmd/Ctrl+Z 撤销）".into();
+                    }
+                    Err(e) => self.status_toast = format!("编码检查失败: {e}"),
                 }
-                tab.dirty = tab.doc.is_dirty();
-                tab.pane.clamp_to_doc(&tab.doc);
-                self.status_toast = "文本工具处理完成 ✓（可 Cmd/Ctrl+Z 撤销）".into();
             }
             Err(e) => {
                 self.status_toast = e;
@@ -1004,7 +1229,6 @@ impl AppState {
             return;
         }
 
-        // Handle Focus early without mutating buffer
         if matches!(cmd, EditorCommand::Focus) {
             self.active_pane = target;
             return;
@@ -1037,9 +1261,9 @@ impl AppState {
         };
 
         let mut toast: Option<String> = None;
+        let mut wal_ops: Vec<EditOp> = Vec::new();
         let mut did_edit = false;
 
-        // Split out borrows cleanly: Primary uses `tabs[tab_idx].pane`, Split uses `self.split_pane`
         let tab = &mut self.tabs[tab_idx];
         let pane: &mut EditorPaneState = match target {
             PaneTarget::Primary => &mut tab.pane,
@@ -1141,7 +1365,6 @@ impl AppState {
                 let total = tab.doc.total_bytes();
                 let old_cur = pane.cursor_byte;
 
-                // Collapse selection when moving Left/Right without Shift
                 if !select
                     && let Some((lo, hi)) = pane.selection_range()
                     && matches!(kind, MoveKind::Left | MoveKind::Right)
@@ -1173,7 +1396,6 @@ impl AppState {
                     MoveKind::Home => {
                         pane.preferred_col = None;
                         let (ls, _, _) = tab.doc.line_bounds_at(old_cur);
-                        // Smart Home: toggle between first non-whitespace char and col 0
                         if let Ok(line) = tab.doc.read_line_at_byte(old_cur, 4096) {
                             let first_non_ws_char = line
                                 .text
@@ -1181,13 +1403,7 @@ impl AppState {
                                 .position(|c| !c.is_whitespace())
                                 .unwrap_or(0);
                             let indent_byte = line.byte_offset_for_char(first_non_ws_char);
-                            if old_cur > indent_byte {
-                                indent_byte
-                            } else if old_cur == indent_byte {
-                                ls
-                            } else {
-                                indent_byte
-                            }
+                            if old_cur == indent_byte { ls } else { indent_byte }
                         } else {
                             ls
                         }
@@ -1251,12 +1467,13 @@ impl AppState {
                     .doc
                     .apply_text_edit(lo, hi, &text, pane.cursor_byte, coalesce_for_typing)
                 {
-                    Ok((new_cur, _)) => {
+                    Ok((new_cur, ops)) => {
                         pane.cursor_byte = new_cur;
                         pane.anchor_byte = None;
                         pane.preferred_col = None;
                         tab.dirty = tab.doc.is_dirty();
                         pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                        wal_ops = ops;
                         did_edit = true;
                     }
                     Err(e) => toast = Some(format!("编码限制: {e}")),
@@ -1267,12 +1484,13 @@ impl AppState {
                     .selection_range()
                     .unwrap_or((pane.cursor_byte, pane.cursor_byte));
                 match tab.doc.apply_text_edit(lo, hi, &text, pane.cursor_byte, None) {
-                    Ok((new_cur, _)) => {
+                    Ok((new_cur, ops)) => {
                         pane.cursor_byte = new_cur;
                         pane.anchor_byte = None;
                         pane.preferred_col = None;
                         tab.dirty = tab.doc.is_dirty();
                         pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                        wal_ops = ops;
                         did_edit = true;
                     }
                     Err(e) => toast = Some(format!("粘贴编码限制: {e}")),
@@ -1281,12 +1499,13 @@ impl AppState {
             EditorCommand::Cut => {
                 if let Some((lo, hi)) = pane.selection_range() {
                     match tab.doc.apply_text_edit(lo, hi, "", pane.cursor_byte, None) {
-                        Ok((new_cur, _)) => {
+                        Ok((new_cur, ops)) => {
                             pane.cursor_byte = new_cur;
                             pane.anchor_byte = None;
                             pane.preferred_col = None;
                             tab.dirty = tab.doc.is_dirty();
                             pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                            wal_ops = ops;
                             did_edit = true;
                         }
                         Err(e) => toast = Some(format!("剪切失败: {e}")),
@@ -1297,7 +1516,6 @@ impl AppState {
                 let (lo, hi) = pane
                     .selection_range()
                     .unwrap_or((pane.cursor_byte, pane.cursor_byte));
-                // Smart Auto-Indent: copy leading whitespace up to `lo`
                 let leading_ws = if let Ok(line) = tab.doc.read_line_at_byte(lo, 4096) {
                     let col = line.char_index_for_byte(lo);
                     line.text
@@ -1313,12 +1531,13 @@ impl AppState {
                     .doc
                     .apply_text_edit(lo, hi, &insert_str, pane.cursor_byte, None)
                 {
-                    Ok((new_cur, _)) => {
+                    Ok((new_cur, ops)) => {
                         pane.cursor_byte = new_cur;
                         pane.anchor_byte = None;
                         pane.preferred_col = None;
                         tab.dirty = tab.doc.is_dirty();
                         pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                        wal_ops = ops;
                         did_edit = true;
                     }
                     Err(e) => toast = Some(format!("换行失败: {e}")),
@@ -1327,39 +1546,37 @@ impl AppState {
             EditorCommand::Tab { shift } => {
                 let sel = pane.selection_range();
                 if let Some((lo, hi)) = sel {
-                    // Check if selection spans multiple lines or Shift+Tab
                     let (_, end_c, _) = tab.doc.line_bounds_at(lo);
                     if shift || hi > end_c {
                         match tab
                             .doc
                             .indent_range(lo, hi, pane.cursor_byte, &indent_unit, shift)
                         {
-                            Ok((new_cur, new_anchor, _)) => {
+                            Ok((new_cur, new_anchor, ops)) => {
                                 pane.cursor_byte = new_cur;
                                 pane.anchor_byte = new_anchor;
                                 pane.preferred_col = None;
                                 tab.dirty = tab.doc.is_dirty();
                                 pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                                wal_ops = ops;
                                 did_edit = true;
                             }
                             Err(e) => toast = Some(format!("缩进失败: {e}")),
                         }
-                    } else {
-                        // Single-line selection + Tab -> replace selection with indent unit
-                        if let Ok((new_cur, _)) = tab.doc.apply_text_edit(
-                            lo,
-                            hi,
-                            &indent_unit,
-                            pane.cursor_byte,
-                            None,
-                        ) {
-                            pane.cursor_byte = new_cur;
-                            pane.anchor_byte = None;
-                            pane.preferred_col = None;
-                            tab.dirty = tab.doc.is_dirty();
-                            pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
-                            did_edit = true;
-                        }
+                    } else if let Ok((new_cur, ops)) = tab.doc.apply_text_edit(
+                        lo,
+                        hi,
+                        &indent_unit,
+                        pane.cursor_byte,
+                        None,
+                    ) {
+                        pane.cursor_byte = new_cur;
+                        pane.anchor_byte = None;
+                        pane.preferred_col = None;
+                        tab.dirty = tab.doc.is_dirty();
+                        pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                        wal_ops = ops;
+                        did_edit = true;
                     }
                 } else if shift {
                     match tab.doc.indent_range(
@@ -1369,16 +1586,17 @@ impl AppState {
                         &indent_unit,
                         true,
                     ) {
-                        Ok((new_cur, _, _)) => {
+                        Ok((new_cur, _, ops)) => {
                             pane.cursor_byte = new_cur;
                             pane.preferred_col = None;
                             tab.dirty = tab.doc.is_dirty();
                             pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                            wal_ops = ops;
                             did_edit = true;
                         }
                         Err(e) => toast = Some(format!("反缩进失败: {e}")),
                     }
-                } else if let Ok((new_cur, _)) = tab.doc.apply_text_edit(
+                } else if let Ok((new_cur, ops)) = tab.doc.apply_text_edit(
                     pane.cursor_byte,
                     pane.cursor_byte,
                     &indent_unit,
@@ -1389,6 +1607,7 @@ impl AppState {
                     pane.preferred_col = None;
                     tab.dirty = tab.doc.is_dirty();
                     pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    wal_ops = ops;
                     did_edit = true;
                 }
             }
@@ -1415,7 +1634,7 @@ impl AppState {
                     )
                 };
                 if hi > lo
-                    && let Ok((new_cur, _)) =
+                    && let Ok((new_cur, ops)) =
                         tab.doc
                             .apply_text_edit(lo, hi, "", pane.cursor_byte, coalesce_for_typing)
                 {
@@ -1424,6 +1643,7 @@ impl AppState {
                     pane.preferred_col = None;
                     tab.dirty = tab.doc.is_dirty();
                     pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    wal_ops = ops;
                     did_edit = true;
                 }
             }
@@ -1439,7 +1659,7 @@ impl AppState {
                     )
                 };
                 if hi > lo
-                    && let Ok((new_cur, _)) =
+                    && let Ok((new_cur, ops)) =
                         tab.doc.apply_text_edit(lo, hi, "", pane.cursor_byte, None)
                 {
                     pane.cursor_byte = new_cur;
@@ -1447,16 +1667,18 @@ impl AppState {
                     pane.preferred_col = None;
                     tab.dirty = tab.doc.is_dirty();
                     pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    wal_ops = ops;
                     did_edit = true;
                 }
             }
             EditorCommand::Undo => {
-                if let Ok(Some((restored_cur, _))) = tab.doc.undo_with_cursor() {
+                if let Ok(Some((restored_cur, inv_ops))) = tab.doc.undo_with_cursor() {
                     pane.cursor_byte = restored_cur;
                     pane.anchor_byte = None;
                     pane.preferred_col = None;
                     tab.dirty = tab.doc.is_dirty();
                     pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    wal_ops = inv_ops;
                     toast = Some(format!(
                         "已撤销（剩余 {} 步）",
                         tab.doc.buffer().undo_depth()
@@ -1465,12 +1687,13 @@ impl AppState {
                 }
             }
             EditorCommand::Redo => {
-                if let Ok(Some((restored_cur, _))) = tab.doc.redo_with_cursor() {
+                if let Ok(Some((restored_cur, fwd_ops))) = tab.doc.redo_with_cursor() {
                     pane.cursor_byte = restored_cur;
                     pane.anchor_byte = None;
                     pane.preferred_col = None;
                     tab.dirty = tab.doc.is_dirty();
                     pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    wal_ops = fwd_ops;
                     toast = Some(format!(
                         "已重做（剩余 {} 步）",
                         tab.doc.buffer().redo_depth()
@@ -1480,19 +1703,21 @@ impl AppState {
             }
             EditorCommand::DuplicateLine => {
                 if let Some((lo, hi)) = pane.selection_range() {
-                    if let Ok((sel_text, false)) = tab.doc.read_selection_capped(lo, hi, 4 * 1024 * 1024)
-                        && let Ok((new_cur, _)) =
+                    if let Ok((sel_text, false)) =
+                        tab.doc.read_selection_capped(lo, hi, 4 * 1024 * 1024)
+                        && let Ok((new_cur, ops)) =
                             tab.doc.apply_text_edit(hi, hi, &sel_text, pane.cursor_byte, None)
                     {
                         pane.anchor_byte = Some(hi);
                         pane.cursor_byte = new_cur;
                         tab.dirty = tab.doc.is_dirty();
                         pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                        wal_ops = ops;
                         did_edit = true;
                     }
                 } else if let Ok(line) = tab.doc.read_line_at_byte(pane.cursor_byte, 65536) {
                     let insert = format!("\n{}", line.text);
-                    if let Ok((new_cur, _)) = tab.doc.apply_text_edit(
+                    if let Ok((new_cur, ops)) = tab.doc.apply_text_edit(
                         line.byte_end_content,
                         line.byte_end_content,
                         &insert,
@@ -1503,6 +1728,7 @@ impl AppState {
                         pane.anchor_byte = None;
                         tab.dirty = tab.doc.is_dirty();
                         pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                        wal_ops = ops;
                         did_edit = true;
                     }
                 }
@@ -1517,7 +1743,7 @@ impl AppState {
                     (ls, lf)
                 };
                 if del_hi > del_lo
-                    && let Ok((new_cur, _)) =
+                    && let Ok((new_cur, ops)) =
                         tab.doc.apply_text_edit(del_lo, del_hi, "", pane.cursor_byte, None)
                 {
                     pane.cursor_byte = new_cur;
@@ -1525,12 +1751,23 @@ impl AppState {
                     pane.preferred_col = None;
                     tab.dirty = tab.doc.is_dirty();
                     pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    wal_ops = ops;
                     did_edit = true;
                 }
             }
         }
 
-        // Keep sibling pane clamped if both panes show the same document
+        // Persist incremental WAL frames immediately (O(edit_size), microseconds, never full-file copy!)
+        if did_edit {
+            let paths = self.paths.clone();
+            let tab = &mut self.tabs[tab_idx];
+            if !tab.dirty {
+                tab.clear_wal(&paths);
+            } else {
+                tab.record_wal_ops(&paths, &wal_ops);
+            }
+        }
+
         if did_edit && self.split_tab == Some(self.active_tab) {
             match target {
                 PaneTarget::Primary => self.split_pane.clamp_to_doc(&self.tabs[tab_idx].doc),
@@ -1548,8 +1785,11 @@ impl AppState {
             if self.show_markdown_preview || self.sidebar_mode == SidebarMode::Outline {
                 self.refresh_markdown_views();
             }
-            if self.show_find_bar && !self.find_query.is_empty() && !self.tabs[tab_idx].is_large_file() {
-                self.run_find_in_active(false);
+            if self.show_find_bar
+                && !self.find_query.is_empty()
+                && self.tabs[tab_idx].doc.total_bytes() <= ASYNC_SEARCH_THRESHOLD
+            {
+                let _ = self.start_find_in_active(false);
             }
         }
     }
@@ -1670,36 +1910,24 @@ impl AppState {
         });
     }
 
-    fn check_external_changes(&mut self) {
-        let auto_reload = self.config.auto_reload_clean_tabs;
-        let mut reloaded_count = 0usize;
-        let mut conflict_count = 0usize;
-
-        for tab in &mut self.tabs {
-            let Ok(changed) = tab.doc.has_changed_on_disk() else {
-                continue;
-            };
-            if !changed {
-                continue;
-            }
-
-            if !tab.dirty && auto_reload {
-                if tab.doc.reload_from_disk().is_ok() {
-                    tab.pane.clamp_to_doc(&tab.doc);
-                    tab.external_change_pending = false;
-                    reloaded_count += 1;
-                }
-            } else {
-                tab.external_change_pending = true;
-                conflict_count += 1;
-            }
+    fn probe_external_changes_bg(&mut self) -> Task<Message> {
+        if self.watch_in_flight {
+            return Task::none();
         }
-
-        if conflict_count > 0 {
-            self.status_toast = format!("检测到 {conflict_count} 个文件在外部被修改，请确认处理");
-        } else if reloaded_count > 0 {
-            self.status_toast = format!("已自动重载 {reloaded_count} 个外部更新的文件");
+        let targets: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let path = t.doc.path()?.to_path_buf();
+                let fp = t.doc.buffer().original_source()?.fingerprint().clone();
+                Some((t.id.clone(), path, fp))
+            })
+            .collect();
+        if targets.is_empty() {
+            return Task::none();
         }
+        self.watch_in_flight = true;
+        jobs::probe_external_changes_async(targets, Message::ExternalChangesDetected)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -1734,10 +1962,8 @@ impl AppState {
                 }
             }
             Message::ConfirmCloseSave => {
-                if let Some(PendingModal::CloseDirtyTab(idx)) = self.pending_modal.take()
-                    && self.save_tab(idx, false)
-                {
-                    self.close_tab_immediately(idx);
+                if let Some(PendingModal::CloseDirtyTab(idx)) = self.pending_modal.take() {
+                    return self.begin_save_tab(idx, false, true);
                 }
             }
             Message::ConfirmCloseDiscard => {
@@ -1749,18 +1975,58 @@ impl AppState {
                 self.pending_modal = None;
             }
             Message::OpenFileDialog => {
-                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                    self.open_path(path);
-                }
+                return jobs::pick_file_async(Message::FilePicked);
             }
+            Message::FilePicked(Some(path)) => {
+                return self.open_path(path);
+            }
+            Message::FilePicked(None) => {}
             Message::OpenFolderDialog => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    self.open_folder(dir);
-                }
+                return jobs::pick_folder_async(|dir| {
+                    Message::FolderPicked(FolderPickPurpose::OpenWorkspace, dir)
+                });
             }
+            Message::FolderPicked(purpose, Some(dir)) => match purpose {
+                FolderPickPurpose::OpenWorkspace => {
+                    return self.open_folder_async(dir);
+                }
+                FolderPickPurpose::OpenFolderSearch => {
+                    self.show_sidebar = true;
+                    self.sidebar_mode = SidebarMode::FolderSearch;
+                    return self.open_folder_async(dir);
+                }
+                FolderPickPurpose::CustomDataDir => {
+                    match DataPaths::save_custom_data_dir(Some(&dir)) {
+                        Ok(_) => {
+                            self.paths = DataPaths {
+                                root: dir.clone(),
+                                is_portable: false,
+                            };
+                            let _ = self.paths.ensure_dirs();
+                            self.persist_session();
+                            self.status_toast =
+                                format!("数据目录已切换至 {} ✓", dir.display());
+                        }
+                        Err(e) => self.status_toast = format!("设置数据目录失败: {e}"),
+                    }
+                }
+            },
+            Message::FolderPicked(_, None) => {}
+            Message::WorkspaceTreeLoaded(root, res) => match res {
+                Ok(tree) => {
+                    let count = tree.len();
+                    self.workspace_tree = tree;
+                    self.workspace_root = Some(root);
+                    self.show_sidebar = true;
+                    if self.sidebar_mode != SidebarMode::FolderSearch {
+                        self.sidebar_mode = SidebarMode::Files;
+                    }
+                    self.status_toast = format!("已打开工作区 ({count} 项)");
+                }
+                Err(e) => self.status_toast = format!("打开文件夹失败: {e}"),
+            },
             Message::OpenPath(path) => {
-                self.open_path(path);
-                return operation::focus(primary_editor_id());
+                return self.open_path(path);
             }
             Message::FileHovered(path) => {
                 self.hovered_file = Some(path);
@@ -1770,11 +2036,89 @@ impl AppState {
             }
             Message::SaveActive => {
                 let idx = self.focused_tab_index();
-                self.save_tab(idx, false);
+                return self.begin_save_tab(idx, false, false);
             }
             Message::SaveAsActive => {
                 let idx = self.focused_tab_index();
-                self.save_tab(idx, true);
+                return self.begin_save_tab(idx, true, false);
+            }
+            Message::SaveTargetPicked {
+                tab_id,
+                path: Some(target),
+                close_after_save,
+            } => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    return self.launch_async_save(idx, target, close_after_save);
+                }
+            }
+            Message::SaveTargetPicked { path: None, .. } => {}
+            Message::AsyncSaveTempReady {
+                tab_id,
+                target,
+                expected_rev,
+                close_after_save,
+                result,
+            } => {
+                self.is_saving = false;
+                let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                    if let Ok((tmp, _)) = result {
+                        let _ = std::fs::remove_file(tmp);
+                    }
+                    return Task::none();
+                };
+                match result {
+                    Ok((tmp_path, bytes)) => {
+                        if self.tabs[idx].doc.revision() != expected_rev {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            self.status_toast = "保存期间内容有新改动，正在重新保存最新内容…".into();
+                            return self.launch_async_save(idx, target, close_after_save);
+                        }
+                        match self.tabs[idx].doc.commit_async_save(&tmp_path, target.clone()) {
+                            Ok(()) => {
+                                let title = target
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("已保存")
+                                    .to_string();
+                                let paths = self.paths.clone();
+                                {
+                                    let tab = &mut self.tabs[idx];
+                                    tab.title = title;
+                                    tab.dirty = false;
+                                    tab.external_change_pending = false;
+                                    tab.pane.clamp_to_doc(&tab.doc);
+                                    tab.clear_wal(&paths);
+                                }
+                                self.status_toast = format!("已安全保存 ({bytes} B) ✓");
+                                if close_after_save {
+                                    self.close_tab_immediately(idx);
+                                    return Task::none();
+                                }
+                                self.refresh_checkpoints();
+                                self.persist_session();
+                                return self.schedule_line_index_for_tab(idx);
+                            }
+                            Err(e) => {
+                                self.status_toast = format!("原子替换保存失败: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("保存失败: {e}");
+                    }
+                }
+            }
+            Message::LineIndexReady(tab_id, res) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.indexing = false;
+                    if let Ok(index) = res {
+                        let total_lines = index.total_lines();
+                        if tab.doc.install_full_line_index(index).is_ok() {
+                            tab.pane.clamp_to_doc(&tab.doc);
+                            self.status_toast = format!("精确行索引就绪（共 {total_lines} 行）✓");
+                        }
+                    }
+                }
             }
             Message::EditorCmd(target, cmd) => {
                 self.handle_editor_command(target, cmd);
@@ -1813,7 +2157,8 @@ impl AppState {
                             if self.active_pane == PaneTarget::Split {
                                 self.split_pane.cursor_byte = tab.pane.cursor_byte;
                                 self.split_pane.anchor_byte = None;
-                                self.split_pane.center_on_line(&tab.doc, line_no.saturating_sub(1));
+                                self.split_pane
+                                    .center_on_line(&tab.doc, line_no.saturating_sub(1));
                             }
                             self.status_toast = format!("已定位到第 {line_no} 行");
                         }
@@ -1827,6 +2172,8 @@ impl AppState {
                 self.show_replace_row = with_replace;
             }
             Message::CloseFindBar => {
+                self.search_cancel.store(true, Ordering::Relaxed);
+                self.is_searching = false;
                 self.show_find_bar = false;
                 self.find_matches.clear();
                 self.find_current_idx = None;
@@ -1834,14 +2181,15 @@ impl AppState {
             }
             Message::FindQueryChanged(q) => {
                 self.find_query = q;
-                // Instant live search preview on normal-sized files (<= 4 MiB)
                 let can_live = self
                     .tabs
                     .get(self.focused_tab_index())
-                    .is_some_and(|t| t.doc.total_bytes() <= 4 * 1024 * 1024);
+                    .is_some_and(|t| t.doc.total_bytes() <= ASYNC_SEARCH_THRESHOLD);
                 if can_live {
-                    self.run_find_in_active(false);
+                    return self.start_find_in_active(false);
                 } else if self.find_query.is_empty() {
+                    self.search_cancel.store(true, Ordering::Relaxed);
+                    self.is_searching = false;
                     self.find_matches.clear();
                     self.find_current_idx = None;
                 }
@@ -1852,27 +2200,37 @@ impl AppState {
             Message::ToggleFindCase => {
                 self.find_case_sensitive = !self.find_case_sensitive;
                 if !self.find_query.is_empty() {
-                    self.run_find_in_active(false);
+                    return self.start_find_in_active(false);
                 }
             }
             Message::ToggleFindRegex => {
                 self.find_use_regex = !self.find_use_regex;
                 if !self.find_query.is_empty() {
-                    self.run_find_in_active(false);
+                    return self.start_find_in_active(false);
                 }
             }
             Message::ToggleFindWholeWord => {
                 self.find_whole_word = !self.find_whole_word;
                 if !self.find_query.is_empty() {
-                    self.run_find_in_active(false);
+                    return self.start_find_in_active(false);
                 }
             }
             Message::RunFindInActive => {
-                self.run_find_in_active(true);
+                return self.start_find_in_active(true);
+            }
+            Message::FindCompleted {
+                job_id,
+                jump_to_first,
+                elapsed_ms,
+                result,
+            } => {
+                if job_id == self.search_job_id {
+                    self.apply_find_report(jump_to_first, elapsed_ms, result);
+                }
             }
             Message::FindNextMatch => {
                 if self.find_matches.is_empty() {
-                    self.run_find_in_active(true);
+                    return self.start_find_in_active(true);
                 } else {
                     let next = self
                         .find_current_idx
@@ -1883,7 +2241,7 @@ impl AppState {
             }
             Message::FindPrevMatch => {
                 if self.find_matches.is_empty() {
-                    self.run_find_in_active(true);
+                    return self.start_find_in_active(true);
                 } else {
                     let len = self.find_matches.len();
                     let prev = self
@@ -1894,7 +2252,7 @@ impl AppState {
                 }
             }
             Message::ReplaceCurrentMatch => {
-                self.replace_current_match();
+                return self.replace_current_match();
             }
             Message::RunReplaceAllInActive => {
                 self.run_replace_all_in_active();
@@ -1924,9 +2282,9 @@ impl AppState {
             }
             Message::ToggleSidebar => {
                 if self.workspace_root.is_none() && !self.show_sidebar {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        self.open_folder(dir);
-                    }
+                    return jobs::pick_folder_async(|dir| {
+                        Message::FolderPicked(FolderPickPurpose::OpenWorkspace, dir)
+                    });
                 } else {
                     self.show_sidebar = !self.show_sidebar;
                 }
@@ -1936,15 +2294,13 @@ impl AppState {
                 self.show_sidebar = true;
             }
             Message::OpenFolderSearch => {
-                if self.workspace_root.is_none()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.open_folder(dir);
+                if self.workspace_root.is_none() {
+                    return jobs::pick_folder_async(|dir| {
+                        Message::FolderPicked(FolderPickPurpose::OpenFolderSearch, dir)
+                    });
                 }
-                if self.workspace_root.is_some() {
-                    self.show_sidebar = true;
-                    self.sidebar_mode = SidebarMode::FolderSearch;
-                }
+                self.show_sidebar = true;
+                self.sidebar_mode = SidebarMode::FolderSearch;
             }
             Message::FolderSearchQueryChanged(q) => {
                 self.folder_search_query = q;
@@ -1953,7 +2309,19 @@ impl AppState {
                 let Some(root) = self.workspace_root.clone() else {
                     return Task::none();
                 };
-                let t0 = Instant::now();
+                if self.folder_search_query.is_empty() {
+                    self.folder_search_hits.clear();
+                    self.folder_search_summary.clear();
+                    return Task::none();
+                }
+                self.folder_search_cancel.store(true, Ordering::Relaxed);
+                self.folder_search_job_id = self.folder_search_job_id.wrapping_add(1);
+                let job_id = self.folder_search_job_id;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.folder_search_cancel = cancel.clone();
+                self.is_folder_searching = true;
+                self.folder_search_summary = "后台搜索中…".into();
+
                 let opts = SearchOptions {
                     query: self.folder_search_query.clone(),
                     case_sensitive: self.find_case_sensitive,
@@ -1961,16 +2329,35 @@ impl AppState {
                     whole_word: self.find_whole_word,
                     max_results: 500,
                 };
-                match search_directory(&root, &opts) {
+                return jobs::search_directory_async(
+                    root,
+                    opts,
+                    cancel,
+                    move |elapsed_ms, result| Message::FolderSearchCompleted {
+                        job_id,
+                        elapsed_ms,
+                        result,
+                    },
+                );
+            }
+            Message::FolderSearchCompleted {
+                job_id,
+                elapsed_ms,
+                result,
+            } => {
+                if job_id != self.folder_search_job_id {
+                    return Task::none();
+                }
+                self.is_folder_searching = false;
+                match result {
                     Ok(report) => {
-                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
                         let suffix = if report.truncated { "+" } else { "" };
                         self.folder_search_summary = format!(
                             "扫描 {} 文件，命中 {}{} 处 ({:.0} ms)",
                             report.files_scanned,
                             report.hits.len(),
                             suffix,
-                            ms
+                            elapsed_ms
                         );
                         self.folder_search_hits = report.hits;
                     }
@@ -1980,13 +2367,13 @@ impl AppState {
                 }
             }
             Message::OpenFolderHit(path, byte_off, line_no) => {
-                self.open_path(path);
+                let open_task = self.open_path(path);
                 let q_len = self.folder_search_query.len();
                 if let Some(tab) = self.active_tab_mut() {
                     tab.jump_to_byte_range(byte_off, q_len);
                     self.status_toast = format!("已跳转至第 {line_no} 行");
                 }
-                return operation::focus(primary_editor_id());
+                return open_task;
             }
             Message::ToggleSplitView => {
                 if self.split_tab.is_some() {
@@ -2044,7 +2431,7 @@ impl AppState {
                 };
                 if let Some(tab) = self.active_tab() {
                     if tab.is_large_file() {
-                        self.status_toast = "超大文件（>8 MiB）不创建全量存档点，由增量 WAL 保护".into();
+                        self.status_toast = "超大文件（>8 MiB）由增量 CRC32 WAL 实时保护".into();
                     } else if let Ok(Some(text)) = tab.doc.read_all_for_display(FULL_TEXT_TOOL_LIMIT)
                     {
                         let key = document_key(tab.doc.path(), &tab.id);
@@ -2092,13 +2479,20 @@ impl AppState {
                 ) && let Ok(bytes) = load_checkpoint_bytes(&self.paths, &key, &entry)
                 {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
-                    if let Some(tab) = self.active_tab_mut()
-                        && tab.doc.replace_all_from_editor_text(&text).is_ok()
-                    {
-                        tab.dirty = true;
-                        tab.pane.clamp_to_doc(&tab.doc);
-                        self.status_toast =
-                            format!("已恢复到存档点「{}」✓（可撤销）", entry.label);
+                    let paths = self.paths.clone();
+                    if let Some(tab) = self.active_tab_mut() {
+                        let start = tab.doc.content_start_byte();
+                        let total = tab.doc.total_bytes();
+                        if let Ok((new_cur, ops)) =
+                            tab.doc.apply_text_edit(start, total, &text, tab.pane.cursor_byte, None)
+                        {
+                            tab.dirty = true;
+                            tab.record_wal_ops(&paths, &ops);
+                            tab.pane.cursor_byte = new_cur;
+                            tab.pane.clamp_to_doc(&tab.doc);
+                            self.status_toast =
+                                format!("已恢复到存档点「{}」✓（可撤销）", entry.label);
+                        }
                     }
                 }
             }
@@ -2123,25 +2517,6 @@ impl AppState {
                         } else {
                             "已关闭日志实时追踪".into()
                         };
-                    }
-                }
-            }
-            Message::TailTick => {
-                for tab in &mut self.tabs {
-                    if !tab.tail_mode || tab.dirty {
-                        continue;
-                    }
-                    if tab.doc.has_changed_on_disk().unwrap_or(false)
-                        && tab.doc.reload_from_disk().is_ok()
-                    {
-                        let end = tab.doc.total_bytes();
-                        tab.pane.cursor_byte = end;
-                        tab.pane.anchor_byte = None;
-                        let max_line = tab.doc.estimated_total_lines().saturating_sub(1);
-                        tab.pane.scroll_y_lines =
-                            max_line.saturating_sub(tab.pane.viewport_rows.max(1) as u64 / 2)
-                                as f64;
-                        self.status_toast = format!("Tail 追踪已更新 ({})", tab.title);
                     }
                 }
             }
@@ -2206,21 +2581,9 @@ impl AppState {
                 };
             }
             Message::PickCustomDataDir => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    match DataPaths::save_custom_data_dir(Some(&dir)) {
-                        Ok(_) => {
-                            self.paths = DataPaths {
-                                root: dir.clone(),
-                                is_portable: false,
-                            };
-                            let _ = self.paths.ensure_dirs();
-                            self.persist_session();
-                            self.status_toast =
-                                format!("数据目录已切换至 {} ✓", dir.display());
-                        }
-                        Err(e) => self.status_toast = format!("设置数据目录失败: {e}"),
-                    }
-                }
+                return jobs::pick_folder_async(|dir| {
+                    Message::FolderPicked(FolderPickPurpose::CustomDataDir, dir)
+                });
             }
             Message::ResetCustomDataDir => match DataPaths::save_custom_data_dir(None) {
                 Ok(_) => {
@@ -2231,31 +2594,72 @@ impl AppState {
                 }
                 Err(e) => self.status_toast = format!("恢复默认目录失败: {e}"),
             },
-            Message::WindowFocused | Message::CheckExternalChanges => {
-                self.check_external_changes();
+            Message::WindowFocused | Message::CheckExternalChanges | Message::ExternalWatchTick => {
+                return self.probe_external_changes_bg();
+            }
+            Message::ExternalChangesDetected(changed_ids) => {
+                self.watch_in_flight = false;
+                if changed_ids.is_empty() {
+                    return Task::none();
+                }
+                let auto_reload = self.config.auto_reload_clean_tabs;
+                let mut reloaded = 0usize;
+                let mut conflicts = 0usize;
+                let mut tailed_name: Option<String> = None;
+
+                for tab in &mut self.tabs {
+                    if !changed_ids.contains(&tab.id) {
+                        continue;
+                    }
+                    if !tab.dirty && tab.tail_mode {
+                        if tab.doc.reload_from_disk().is_ok() {
+                            let end = tab.doc.total_bytes();
+                            tab.pane.cursor_byte = end;
+                            tab.pane.anchor_byte = None;
+                            let max_line = tab.doc.estimated_total_lines().saturating_sub(1);
+                            tab.pane.scroll_y_lines =
+                                max_line.saturating_sub(tab.pane.viewport_rows.max(1) as u64 / 2)
+                                    as f64;
+                            tab.external_change_pending = false;
+                            tailed_name = Some(tab.title.clone());
+                        }
+                    } else if !tab.dirty && auto_reload {
+                        if tab.doc.reload_from_disk().is_ok() {
+                            tab.pane.clamp_to_doc(&tab.doc);
+                            tab.external_change_pending = false;
+                            reloaded += 1;
+                        }
+                    } else {
+                        tab.external_change_pending = true;
+                        conflicts += 1;
+                    }
+                }
+
+                if conflicts > 0 {
+                    self.status_toast =
+                        format!("检测到 {conflicts} 个文件在外部被修改，请确认处理");
+                } else if let Some(name) = tailed_name {
+                    self.status_toast = format!("Tail 追踪已更新 ({name})");
+                } else if reloaded > 0 {
+                    self.status_toast = format!("已自动重载 {reloaded} 个外部更新的文件");
+                }
+                return self.schedule_missing_line_indexes();
             }
             Message::ReloadExternalActive => {
-                let mut removed_draft = None;
-                let mut removed_wal = None;
-                let mut reloaded = false;
-                if let Some(tab) = self.active_tab_mut()
+                let paths = self.paths.clone();
+                let mut reloaded_idx = None;
+                if let Some(tab) = self.tabs.get_mut(self.active_tab)
                     && tab.doc.reload_from_disk().is_ok()
                 {
                     tab.dirty = false;
                     tab.external_change_pending = false;
-                    removed_draft = tab.draft_file.take();
-                    removed_wal = tab.wal_file.take();
+                    tab.clear_wal(&paths);
                     tab.pane.clamp_to_doc(&tab.doc);
-                    reloaded = true;
+                    reloaded_idx = Some(self.active_tab);
                 }
-                if let Some(df) = removed_draft {
-                    remove_draft_file(&self.paths, &df);
-                }
-                if let Some(wf) = removed_wal {
-                    remove_draft_file(&self.paths, &wf);
-                }
-                if reloaded {
+                if let Some(idx) = reloaded_idx {
                     self.status_toast = "已从磁盘重新加载 ✓".into();
+                    return self.schedule_line_index_for_tab(idx);
                 }
             }
             Message::DismissExternalBanner => {
@@ -2433,6 +2837,8 @@ impl AppState {
                 } else if self.diff_view.is_some() {
                     self.diff_view = None;
                 } else if self.show_find_bar {
+                    self.search_cancel.store(true, Ordering::Relaxed);
+                    self.is_searching = false;
                     self.show_find_bar = false;
                     self.find_matches.clear();
                     self.find_current_idx = None;
@@ -2453,7 +2859,7 @@ impl AppState {
                 let count = self.tabs.len();
                 for idx in 0..count {
                     if self.tabs[idx].dirty {
-                        self.save_tab(idx, false);
+                        self.save_tab_sync_for_exit(idx);
                     }
                 }
                 self.persist_session();
@@ -2475,11 +2881,11 @@ mod tests {
 
     #[test]
     fn unified_editor_typing_undo_redo_indent_and_find_replace_work_seamlessly() {
-        let mut app = AppState::new_and_restore();
-        app.tabs.clear();
-        app.create_untitled_tab();
+        let dir = std::env::temp_dir().join("nyanotepad_test_stage1b");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = DataPaths::resolve(Some(&dir), None);
+        let mut app = AppState::new_with_paths(paths, false);
 
-        // Type lines with smart auto-indent
         let _ = app.update(Message::EditorCmd(
             PaneTarget::Primary,
             EditorCommand::InsertText("    fn demo() {".into()),
@@ -2501,7 +2907,6 @@ mod tests {
             .unwrap();
         assert_eq!(text, "    fn demo() {\n    let x = 1;");
 
-        // Undo removes "let x = 1;"
         let _ = app.update(Message::UndoActive);
         let text2 = app
             .active_tab()
@@ -2512,7 +2917,6 @@ mod tests {
             .unwrap();
         assert_eq!(text2, "    fn demo() {\n    ");
 
-        // Redo brings it back
         let _ = app.update(Message::RedoActive);
         let text3 = app
             .active_tab()
@@ -2523,7 +2927,6 @@ mod tests {
             .unwrap();
         assert_eq!(text3, "    fn demo() {\n    let x = 1;");
 
-        // Select all + Tab indents both lines by 4 spaces
         let _ = app.update(Message::EditorCmd(PaneTarget::Primary, EditorCommand::SelectAll));
         let _ = app.update(Message::EditorCmd(
             PaneTarget::Primary,
@@ -2538,7 +2941,6 @@ mod tests {
             .unwrap();
         assert_eq!(text4, "        fn demo() {\n        let x = 1;");
 
-        // Find + single replace
         let _ = app.update(Message::FindQueryChanged("let".into()));
         let _ = app.update(Message::ReplaceTextChanged("const".into()));
         let _ = app.update(Message::ReplaceCurrentMatch);
@@ -2550,5 +2952,58 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(text5.contains("const x = 1;"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_wal_recovers_unsaved_edits_across_restarts_for_backed_files() {
+        let dir = std::env::temp_dir().join("nyanotepad_test_wal_restart");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_dir = dir.join("data");
+        let file_path = dir.join("large_like.log");
+        std::fs::write(&file_path, "line1\nline2\nline3\n").unwrap();
+
+        // Session 1: open file, edit without saving, persist session & exit
+        {
+            let paths = DataPaths::resolve(Some(&data_dir), None);
+            let mut app = AppState::new_with_paths(paths, false);
+            let _ = app.open_path(file_path.clone());
+            let _ = app.update(Message::EditorCmd(
+                PaneTarget::Primary,
+                EditorCommand::InsertText("UNSAVED_HEADER: ".into()),
+            ));
+            assert!(app.active_tab().unwrap().dirty);
+            assert!(app.active_tab().unwrap().wal_file.is_some());
+            app.persist_session();
+        }
+
+        // Session 2: reopen from WAL, verify edit survived, make a SECOND edit without saving!
+        {
+            let paths = DataPaths::resolve(Some(&data_dir), None);
+            let mut app = AppState::new_with_paths(paths, false);
+            let tab = app.active_tab().unwrap();
+            assert!(tab.dirty);
+            let restored = tab.doc.read_all_for_display(4096).unwrap().unwrap();
+            assert_eq!(restored, "UNSAVED_HEADER: line1\nline2\nline3\n");
+
+            let _ = app.update(Message::EditorCmd(
+                PaneTarget::Primary,
+                EditorCommand::InsertText("SECOND_".into()),
+            ));
+            app.persist_session();
+        }
+
+        // Session 3: reopen again — BOTH session 1 & session 2 WAL edits MUST survive!
+        {
+            let paths = DataPaths::resolve(Some(&data_dir), None);
+            let app = AppState::new_with_paths(paths, false);
+            let tab = app.active_tab().unwrap();
+            assert!(tab.dirty);
+            let restored2 = tab.doc.read_all_for_display(4096).unwrap().unwrap();
+            assert!(restored2.starts_with("UNSAVED_HEADER: SECOND_line1\n"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
