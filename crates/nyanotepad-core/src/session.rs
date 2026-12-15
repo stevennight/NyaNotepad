@@ -12,7 +12,40 @@ pub const SESSION_FORMAT_VERSION: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemePreference {
     Dark,
+    OneDark,
     Light,
+    WarmPaper,
+}
+
+impl ThemePreference {
+    pub const ALL: &'static [Self] = &[
+        Self::Dark,
+        Self::OneDark,
+        Self::Light,
+        Self::WarmPaper,
+    ];
+
+    pub fn is_dark(self) -> bool {
+        matches!(self, Self::Dark | Self::OneDark)
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Dark => "Tokyo Dark",
+            Self::OneDark => "One Dark",
+            Self::Light => "GitHub Light",
+            Self::WarmPaper => "Warm Paper",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Dark => Self::OneDark,
+            Self::OneDark => Self::Light,
+            Self::Light => Self::WarmPaper,
+            Self::WarmPaper => Self::Dark,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

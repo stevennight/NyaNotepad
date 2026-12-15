@@ -136,7 +136,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .width(Fill)
         .height(Fill);
 
-    // Centered modal overlays (topmost priority: confirm > palette > quick open > settings > goto line > context menu)
+    // Centered modal overlays (topmost priority: confirm > palette > quick open > settings > shortcuts > goto line > context menu)
     if let Some(modal) = &state.pending_modal {
         stack![base, overlays::floating_overlay(overlays::confirm_modal(state, modal, p))].into()
     } else if state.show_command_palette {
@@ -145,6 +145,8 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         stack![base, overlays::floating_overlay(overlays::quick_open_modal(state, p))].into()
     } else if state.show_settings {
         stack![base, overlays::floating_overlay(overlays::settings_panel(state, p))].into()
+    } else if state.show_shortcuts {
+        stack![base, overlays::floating_overlay(overlays::shortcuts_modal(p))].into()
     } else if state.show_goto_line {
         stack![base, overlays::floating_overlay(overlays::goto_line_modal(state, p))].into()
     } else if let Some(menu) = &state.context_menu {
@@ -263,6 +265,12 @@ fn activity_rail(state: &AppState, p: Palette) -> Element<'_, Message> {
                 state.show_command_palette,
                 "命令面板 (Cmd/Ctrl+Shift+P)",
                 Message::ToggleCommandPalette
+            ),
+            rail_icon(
+                icons::keyboard(16.0, c(state.show_shortcuts)),
+                state.show_shortcuts,
+                "快捷键速查表 (Cmd/Ctrl+?)",
+                Message::ToggleShortcuts
             ),
             rail_icon(
                 icons::settings(16.0, c(state.show_settings)),
@@ -511,7 +519,24 @@ fn status_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
     let total_prefix = if target_tab.doc.is_indexed() { "" } else { "~" };
     let sel_info = pane
         .selection_range()
-        .map(|(lo, hi)| format!(" ({} B)", hi - lo))
+        .map(|(lo, hi)| {
+            let bytes = hi - lo;
+            if bytes <= 256 * 1024 {
+                if let Ok((s, _)) = target_tab.doc.read_selection_capped(lo, hi, 256 * 1024) {
+                    let chars = s.chars().count();
+                    let newlines = s.bytes().filter(|&b| b == b'\n').count();
+                    if newlines > 0 {
+                        format!(" (选中 {} 行, {} 字符)", newlines + 1, chars)
+                    } else {
+                        format!(" (选中 {} 字符)", chars)
+                    }
+                } else {
+                    format!(" (选中 {})", format_bytes(bytes))
+                }
+            } else {
+                format!(" (选中 {})", format_bytes(bytes))
+            }
+        })
         .unwrap_or_default();
 
     let size_text = format_bytes(target_tab.doc.total_bytes());
@@ -608,11 +633,15 @@ fn status_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
                 p,
             ),
             with_tooltip(
-                button(text("主题").size(11.5).color(p.text_primary))
-                    .padding([2, 6])
-                    .style(theme::ghost_button(p))
-                    .on_press(Message::ToggleTheme),
-                "切换深色 / 浅色界面主题",
+                button(
+                    text(state.config.theme.display_name())
+                        .size(11.5)
+                        .color(p.text_primary),
+                )
+                .padding([2, 6])
+                .style(theme::ghost_button(p))
+                .on_press(Message::ToggleTheme),
+                "切换界面主题（4 套精选配色循环）",
                 tooltip::Position::Top,
                 p,
             ),

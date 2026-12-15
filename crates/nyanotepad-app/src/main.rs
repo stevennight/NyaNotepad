@@ -142,6 +142,7 @@ fn map_shortcut(
                     "t" => Some(Message::ReopenClosedTab),
                     "[" | "{" => Some(Message::CycleTab(-1)),
                     "]" | "}" => Some(Message::CycleTab(1)),
+                    "?" | "/" => Some(Message::ToggleShortcuts),
                     "d" if !captured => Some(Message::DuplicateCurrentLine),
                     "k" if !captured => Some(Message::DeleteCurrentLine),
                     "z" if !captured => Some(Message::RedoActive),
@@ -186,9 +187,10 @@ fn map_shortcut(
 
 impl AppState {
     pub fn theme(&self) -> Theme {
-        match self.config.theme {
-            nyanotepad_core::session::ThemePreference::Dark => Theme::Dark,
-            nyanotepad_core::session::ThemePreference::Light => Theme::Light,
+        if self.config.theme.is_dark() {
+            Theme::Dark
+        } else {
+            Theme::Light
         }
     }
 

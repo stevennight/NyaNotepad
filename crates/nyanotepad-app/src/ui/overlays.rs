@@ -422,10 +422,6 @@ pub fn goto_line_modal(state: &AppState, p: Palette) -> Element<'_, Message> {
 }
 
 pub fn settings_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
-    let theme_label = match state.config.theme {
-        ThemePreference::Dark => "深色 (Dark)",
-        ThemePreference::Light => "浅色 (Light)",
-    };
     let exit_label = if state.config.prompt_on_exit_dirty {
         "退出时逐个询问"
     } else {
@@ -436,6 +432,17 @@ pub fn settings_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
     } else {
         "顶部横幅询问"
     };
+
+    let mut theme_pills = row![].spacing(6).align_y(Alignment::Center);
+    for &pref in ThemePreference::ALL {
+        let active = state.config.theme == pref;
+        theme_pills = theme_pills.push(
+            button(text(pref.display_name()).size(11.5))
+                .padding([4, 9])
+                .style(theme::pill_toggle(p, active))
+                .on_press(Message::SetTheme(pref)),
+        );
+    }
 
     container(
         column![
@@ -452,10 +459,7 @@ pub fn settings_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
             row![
                 text("界面主题").size(13).color(p.text_primary),
                 Space::new().width(Fill),
-                button(text(theme_label).size(12))
-                    .padding([4, 10])
-                    .style(theme::pill_toggle(p, true))
-                    .on_press(Message::ToggleTheme),
+                theme_pills,
             ]
             .align_y(Alignment::Center),
             row![
@@ -573,7 +577,107 @@ pub fn settings_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
     )
     .style(theme::card(p.panel_bg, p.border))
     .padding(20)
-    .width(Length::Fixed(600.0))
+    .width(Length::Fixed(620.0))
+    .into()
+}
+
+/// 2-column scannable Keyboard Shortcuts cheat-sheet modal (`Cmd/Ctrl+?`).
+pub fn shortcuts_modal<'a>(p: Palette) -> Element<'a, Message> {
+    let section = |title: &'static str, rows: &'static [(&'static str, &'static str)]| {
+        let mut col = column![text(title).size(12.5).color(p.accent)].spacing(5);
+        for &(keys, desc) in rows {
+            col = col.push(
+                row![
+                    text(desc).size(12).color(p.text_primary),
+                    Space::new().width(Fill),
+                    container(text(keys).font(Font::MONOSPACE).size(11).color(p.text_muted))
+                        .style(theme::surface(p.editor_bg, p.border, 1.0))
+                        .padding([2, 6]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        container(col)
+            .style(theme::surface(p.panel_bg, p.border, 1.0))
+            .padding(11)
+            .width(Fill)
+    };
+
+    let left_col = column![
+        section(
+            "编辑与代码",
+            &[
+                ("Cmd/Ctrl+Z", "撤销"),
+                ("Cmd/Ctrl+Shift+Z", "重做"),
+                ("Alt+↑ / ↓", "上移 / 下移当前行或选区"),
+                ("Cmd/Ctrl+/", "切换行注释"),
+                ("Cmd/Ctrl+Shift+D", "复制当前行"),
+                ("Cmd/Ctrl+Shift+K", "删除当前行"),
+                ("Tab / Shift+Tab", "块缩进 / 反向缩进"),
+            ],
+        ),
+        section(
+            "查找与替换",
+            &[
+                ("Cmd/Ctrl+F", "智能选区查找"),
+                ("Cmd/Ctrl+H", "查找并替换"),
+                ("Enter / F3", "下一个匹配"),
+                ("Shift+F3", "上一个匹配"),
+                ("Cmd/Ctrl+Shift+F", "在文件夹中搜索"),
+            ],
+        ),
+    ]
+    .spacing(10)
+    .width(Length::FillPortion(1));
+
+    let right_col = column![
+        section(
+            "导航与视图",
+            &[
+                ("Cmd/Ctrl+P", "快速打开文件 / 最近文件"),
+                ("Cmd/Ctrl+Shift+P", "命令面板（全功能直达）"),
+                ("Cmd/Ctrl+G", "跳转到指定行号"),
+                ("Cmd/Ctrl+B", "显示 / 隐藏侧边栏"),
+                ("Cmd/Ctrl+\\", "双栏可编辑分屏"),
+                ("Cmd/Ctrl+D", "与磁盘原文件差异对比"),
+                ("Cmd/Ctrl+,", "设置与数据目录"),
+            ],
+        ),
+        section(
+            "标签页与缩放",
+            &[
+                ("Cmd/Ctrl+N / O / S", "新建 / 打开 / 保存"),
+                ("Cmd/Ctrl+W / Shift+T", "关闭 / 恢复刚关闭标签"),
+                ("Ctrl+Tab / Cmd+Shift+[/]", "循环切换标签页"),
+                ("中键 / 右键标签", "快速关闭 / 标签菜单"),
+                ("Cmd/Ctrl+± / 滚轮", "缩放编辑器字号"),
+                ("Shift+滚轮", "横向平滑滚动"),
+            ],
+        ),
+    ]
+    .spacing(10)
+    .width(Length::FillPortion(1));
+
+    container(
+        column![
+            row![
+                text("NyaNotepad 快捷键速查表").size(15).color(p.accent),
+                Space::new().width(Fill),
+                button(text("关闭 (Esc)").size(12).color(p.text_muted))
+                    .padding([3, 8])
+                    .style(theme::ghost_button(p))
+                    .on_press(Message::ToggleShortcuts),
+            ]
+            .align_y(Alignment::Center),
+            h_divider(p),
+            row![left_col, right_col].spacing(12).width(Fill),
+        ]
+        .spacing(12),
+    )
+    .style(theme::card(p.panel_bg, p.border))
+    .padding(18)
+    .width(Length::Fixed(720.0))
     .into()
 }
 

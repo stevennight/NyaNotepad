@@ -1,4 +1,5 @@
-use crate::state::{AppState, Message, SidebarMode, folder_search_input_id};
+use crate::icons;
+use crate::state::{AppState, Message, SidebarMode, folder_search_input_id, fuzzy_score};
 use crate::theme::{self, Palette};
 use crate::ui::{format_bytes, h_divider};
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
@@ -39,57 +40,182 @@ pub fn sidebar_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
 
     let content: Element<'_, Message> = match state.sidebar_mode {
         SidebarMode::Files => {
-            let mut list = column![].spacing(1);
             if state.workspace_tree.is_empty() {
-                list = list.push(
+                let list = column![
                     button(text("点击选择文件夹...").size(12).color(p.accent))
                         .padding([6, 8])
                         .style(theme::ghost_button(p))
                         .on_press(Message::OpenFolderDialog),
-                );
+                ]
+                .spacing(2);
+                scrollable(list)
+                    .style(theme::custom_scrollable(p))
+                    .height(Fill)
+                    .into()
             } else {
-                for entry in &state.workspace_tree {
-                    if state.is_entry_hidden_by_collapse(entry) {
-                        continue;
-                    }
-                    let indent = "  ".repeat(entry.depth);
-                    if entry.is_dir {
-                        let collapsed = state.collapsed_dirs.contains(&entry.path);
-                        let chev = if collapsed { "▸ " } else { "▾ " };
-                        let label = format!("{indent}{chev}{}", entry.name);
-                        list = list.push(
-                            button(
-                                text(label)
+                let active_path = state.active_tab().and_then(|t| t.doc.path());
+                let q = state.sidebar_filter.trim().to_ascii_lowercase();
+                let mut list = column![].spacing(1);
+
+                if q.is_empty() {
+                    for entry in &state.workspace_tree {
+                        if state.is_entry_hidden_by_collapse(entry) {
+                            continue;
+                        }
+                        let indent_px = (entry.depth as f32) * 12.0;
+                        if entry.is_dir {
+                            let collapsed = state.collapsed_dirs.contains(&entry.path);
+                            let chev = if collapsed { "▸" } else { "▾" };
+                            let row_el = row![
+                                Space::new().width(Length::Fixed(indent_px)),
+                                text(chev).size(11).color(p.text_muted),
+                                icons::files(12.5, p.text_muted),
+                                text(&entry.name)
                                     .size(12)
                                     .color(p.text_muted)
                                     .wrapping(text::Wrapping::None),
-                            )
-                            .width(Fill)
-                            .padding([3, 6])
-                            .style(theme::ghost_button(p))
-                            .on_press(Message::ToggleDirCollapsed(entry.path.clone())),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center);
+
+                            list = list.push(
+                                button(row_el)
+                                    .width(Fill)
+                                    .padding([3, 6])
+                                    .style(theme::ghost_button(p))
+                                    .on_press(Message::ToggleDirCollapsed(entry.path.clone())),
+                            );
+                        } else {
+                            let is_active = active_path.is_some_and(|ap| ap == entry.path.as_path());
+                            let ext = entry
+                                .path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("");
+                            let icon_col = icons::file_type_color(ext, p.text_muted);
+                            let row_el = row![
+                                Space::new().width(Length::Fixed(indent_px + 10.0)),
+                                icons::file(12.5, icon_col),
+                                text(&entry.name)
+                                    .size(12)
+                                    .color(if is_active { p.accent } else { p.text_primary })
+                                    .wrapping(text::Wrapping::None),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center);
+
+                            list = list.push(
+                                button(row_el)
+                                    .width(Fill)
+                                    .padding([3, 6])
+                                    .style(theme::rail_button(p, is_active))
+                                    .on_press(Message::OpenPath(entry.path.clone())),
+                            );
+                        }
+                    }
+                } else {
+                    let mut matched: Vec<(i32, &nyanotepad_core::search::TreeEntry)> = state
+                        .workspace_tree
+                        .iter()
+                        .filter(|e| !e.is_dir)
+                        .filter_map(|e| {
+                            let name_l = e.name.to_ascii_lowercase();
+                            let rel_l = state
+                                .workspace_root
+                                .as_ref()
+                                .and_then(|r| e.path.strip_prefix(r).ok())
+                                .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                                .unwrap_or_else(|| name_l.clone());
+                            let score = fuzzy_score(&q, &name_l)
+                                .map(|s| s + 50)
+                                .or_else(|| fuzzy_score(&q, &rel_l))?;
+                            Some((score, e))
+                        })
+                        .collect();
+                    matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+
+                    if matched.is_empty() {
+                        list = list.push(
+                            container(text("未找到匹配文件").size(11.5).color(p.text_muted))
+                                .padding([8, 6]),
                         );
                     } else {
-                        let label = format!("{indent}  {}", entry.name);
-                        list = list.push(
-                            button(
-                                text(label)
+                        for (_, entry) in matched.into_iter().take(120) {
+                            let is_active = active_path.is_some_and(|ap| ap == entry.path.as_path());
+                            let ext = entry
+                                .path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("");
+                            let icon_col = icons::file_type_color(ext, p.text_muted);
+                            let rel_parent = state
+                                .workspace_root
+                                .as_ref()
+                                .and_then(|r| entry.path.strip_prefix(r).ok())
+                                .and_then(|rel| rel.parent())
+                                .map(|par| par.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+
+                            let mut text_col = column![
+                                text(&entry.name)
                                     .size(12)
-                                    .color(p.text_primary)
+                                    .color(if is_active { p.accent } else { p.text_primary })
                                     .wrapping(text::Wrapping::None),
-                            )
-                            .width(Fill)
-                            .padding([3, 6])
-                            .style(theme::ghost_button(p))
-                            .on_press(Message::OpenPath(entry.path.clone())),
-                        );
+                            ]
+                            .spacing(0);
+                            if !rel_parent.is_empty() {
+                                text_col = text_col.push(
+                                    text(rel_parent)
+                                        .size(10.5)
+                                        .color(p.text_muted)
+                                        .wrapping(text::Wrapping::None),
+                                );
+                            }
+
+                            let row_el = row![icons::file(12.5, icon_col), text_col]
+                                .spacing(6)
+                                .align_y(Alignment::Center);
+
+                            list = list.push(
+                                button(row_el)
+                                    .width(Fill)
+                                    .padding([3, 6])
+                                    .style(theme::rail_button(p, is_active))
+                                    .on_press(Message::OpenPath(entry.path.clone())),
+                            );
+                        }
                     }
                 }
-            }
-            scrollable(list)
-                .style(theme::custom_scrollable(p))
+
+                let mut filter_row = row![
+                    text_input("过滤文件名...", &state.sidebar_filter)
+                        .on_input(Message::SidebarFilterChanged)
+                        .style(theme::custom_input(p))
+                        .size(11.5)
+                        .padding([4, 8]),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center);
+
+                if !state.sidebar_filter.is_empty() {
+                    filter_row = filter_row.push(
+                        button(text("×").size(12).color(p.text_muted))
+                            .padding([3, 7])
+                            .style(theme::ghost_button(p))
+                            .on_press(Message::SidebarFilterChanged(String::new())),
+                    );
+                }
+
+                column![
+                    filter_row,
+                    scrollable(list)
+                        .style(theme::custom_scrollable(p))
+                        .height(Fill),
+                ]
+                .spacing(6)
                 .height(Fill)
                 .into()
+            }
         }
         SidebarMode::FolderSearch => {
             let search_row = row![

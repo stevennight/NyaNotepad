@@ -25,6 +25,7 @@ const CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 const CHEV_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>"#;
 const CHEV_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>"#;
 const FILE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>"#;
+const KEYBOARD_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.001"/><path d="M10 8h.001"/><path d="M14 8h.001"/><path d="M18 8h.001"/><path d="M8 12h.001"/><path d="M12 12h.001"/><path d="M16 12h.001"/><path d="M7 16h10"/></svg>"#;
 
 pub fn files<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(FILES_SVG, size, color) }
 pub fn search<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(SEARCH_SVG, size, color) }
@@ -42,16 +43,23 @@ pub fn close<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(CLOSE_SVG, size,
 pub fn chev_up<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(CHEV_UP_SVG, size, color) }
 pub fn chev_down<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(CHEV_DOWN_SVG, size, color) }
 pub fn file<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(FILE_SVG, size, color) }
+pub fn keyboard<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(KEYBOARD_SVG, size, color) }
 
-/// Subtle language-specific accent color for tab file icons.
+/// Subtle language-specific accent color for tab and tree file icons.
 pub fn file_type_color(ext: &str, fallback: Color) -> Color {
     match ext.to_ascii_lowercase().as_str() {
         "rs" => Color::from_rgb8(0xde, 0x73, 0x45),
         "md" | "markdown" => Color::from_rgb8(0x61, 0xaf, 0xef),
-        "json" | "toml" | "yaml" | "yml" => Color::from_rgb8(0xe5, 0xc0, 0x7b),
+        "json" | "toml" | "yaml" | "yml" | "ini" => Color::from_rgb8(0xe5, 0xc0, 0x7b),
         "js" | "ts" | "jsx" | "tsx" => Color::from_rgb8(0xf1, 0xd4, 0x62),
         "py" => Color::from_rgb8(0x4b, 0x8b, 0xbe),
-        "log" => Color::from_rgb8(0x98, 0xc3, 0x79),
+        "go" => Color::from_rgb8(0x4d, 0xd0, 0xe1),
+        "c" | "h" | "cpp" | "cc" | "hpp" => Color::from_rgb8(0x7c, 0x9c, 0xd4),
+        "java" | "kt" => Color::from_rgb8(0xd9, 0x77, 0x57),
+        "html" | "xml" | "svg" => Color::from_rgb8(0xe0, 0x6c, 0x75),
+        "css" | "scss" => Color::from_rgb8(0xc6, 0x78, 0xdd),
+        "sh" | "bash" | "zsh" | "sql" => Color::from_rgb8(0x56, 0xb6, 0xc2),
+        "log" | "csv" => Color::from_rgb8(0x98, 0xc3, 0x79),
         _ => fallback,
     }
 }

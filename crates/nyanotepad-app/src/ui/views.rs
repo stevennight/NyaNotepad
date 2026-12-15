@@ -7,7 +7,6 @@ use crate::ui::{format_bytes, h_divider};
 use iced::widget::{Space, button, column, container, markdown, row, scrollable, text};
 use iced::{Alignment, Element, Fill, Font, Theme};
 use nyanotepad_core::diff::{ChunkDiffKind, DiffLineKind};
-use nyanotepad_core::session::ThemePreference;
 
 pub fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
     let Some(tab) = state.active_tab() else {
@@ -283,9 +282,10 @@ pub fn diff_view_panel(dv: &DiffViewState, p: Palette) -> Element<'_, Message> {
 }
 
 pub fn markdown_preview_pane(state: &AppState, p: Palette) -> Element<'_, Message> {
-    let md_theme = match state.config.theme {
-        ThemePreference::Dark => Theme::Dark,
-        ThemePreference::Light => Theme::Light,
+    let md_theme = if state.config.theme.is_dark() {
+        Theme::Dark
+    } else {
+        Theme::Light
     };
     let header = container(
         row![

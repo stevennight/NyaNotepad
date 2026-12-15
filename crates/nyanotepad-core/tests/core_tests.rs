@@ -200,6 +200,17 @@ fn session_snapshot_and_draft_roundtrip() {
     assert_eq!(loaded_cfg.theme, ThemePreference::Light);
     assert!(loaded_cfg.show_compact_toolbar);
 
+    // All 4 curated studio themes cycle cleanly and round-trip through TOML
+    assert_eq!(ThemePreference::Dark.next(), ThemePreference::OneDark);
+    assert_eq!(ThemePreference::OneDark.next(), ThemePreference::Light);
+    assert_eq!(ThemePreference::Light.next(), ThemePreference::WarmPaper);
+    assert_eq!(ThemePreference::WarmPaper.next(), ThemePreference::Dark);
+    assert!(ThemePreference::Dark.is_dark() && ThemePreference::OneDark.is_dark());
+    assert!(!ThemePreference::Light.is_dark() && !ThemePreference::WarmPaper.is_dark());
+    cfg.theme = ThemePreference::WarmPaper;
+    cfg.save(&paths).unwrap();
+    assert_eq!(AppConfig::load(&paths).theme, ThemePreference::WarmPaper);
+
     write_draft_file(&paths, "tab_1.draft", "未命名草稿内容".as_bytes()).unwrap();
     let snap = SessionSnapshot {
         format_version: SESSION_FORMAT_VERSION,

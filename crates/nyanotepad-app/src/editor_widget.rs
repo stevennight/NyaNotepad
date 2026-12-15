@@ -583,7 +583,7 @@ struct CacheKey {
     line_h_bits: u32,
     word_wrap: bool,
     syntax_ext: String,
-    dark_theme: bool,
+    theme_pref: ThemePreference,
     font_pref: EditorFontPreference,
 }
 
@@ -664,7 +664,7 @@ impl EditorWidgetState {
             line_h_bits: line_h.to_bits(),
             word_wrap: widget.word_wrap,
             syntax_ext: widget.syntax_ext.to_ascii_lowercase(),
-            dark_theme: widget.theme_pref == ThemePreference::Dark,
+            theme_pref: widget.theme_pref,
             font_pref: widget.font_pref,
         };
 
@@ -688,7 +688,10 @@ impl EditorWidgetState {
         let mut hl_stream = if use_hl {
             let hl_theme = match widget.theme_pref {
                 ThemePreference::Dark => highlighter::Theme::Base16Ocean,
-                ThemePreference::Light => highlighter::Theme::InspiredGitHub,
+                ThemePreference::OneDark => highlighter::Theme::Base16Eighties,
+                ThemePreference::Light | ThemePreference::WarmPaper => {
+                    highlighter::Theme::InspiredGitHub
+                }
             };
             let mut stream = highlighter::Stream::new(&highlighter::Settings {
                 theme: hl_theme,

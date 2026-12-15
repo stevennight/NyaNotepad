@@ -341,6 +341,7 @@ pub enum Message {
     ToggleSidebar,
     SwitchSidebarMode(SidebarMode),
     ToggleDirCollapsed(PathBuf),
+    SidebarFilterChanged(String),
     RefreshWorkspace,
     ResizeSidebar(f32),
     SaveSidebarWidth,
@@ -378,6 +379,7 @@ pub enum Message {
     OpenMarkdownOutline,
     MarkdownLinkClicked(markdown::Uri),
     ToggleSettings,
+    ToggleShortcuts,
     AdjustFontSize(f32),
     ToggleEditorFont,
     CycleTabStyle,
@@ -397,6 +399,7 @@ pub enum Message {
     CycleLineEnding,
     ToggleWordWrap,
     ToggleTheme,
+    SetTheme(ThemePreference),
     ToggleCompactToolbar,
     TogglePromptOnExit,
     ToggleAutoReloadClean,
@@ -446,6 +449,7 @@ pub enum CommandId {
     ToggleMarkdownPreview,
     OpenMarkdownOutline,
     OpenSettings,
+    ShowShortcuts,
     ZoomIn,
     ZoomOut,
     ToggleEditorFont,
@@ -500,11 +504,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: CommandId::ToggleMarkdownPreview, label: "Markdown：开启 / 关闭侧边实时预览", shortcut: "" },
     CommandSpec { id: CommandId::OpenMarkdownOutline, label: "Markdown：打开文档大纲 (Outline)", shortcut: "" },
     CommandSpec { id: CommandId::OpenSettings, label: "打开设置与数据目录配置 (Settings)", shortcut: "Cmd/Ctrl+," },
+    CommandSpec { id: CommandId::ShowShortcuts, label: "快捷键速查表 (Keyboard Shortcuts)", shortcut: "Cmd/Ctrl+?" },
     CommandSpec { id: CommandId::ZoomIn, label: "放大编辑器字号 (Zoom In)", shortcut: "Cmd/Ctrl++" },
     CommandSpec { id: CommandId::ZoomOut, label: "缩小编辑器字号 (Zoom Out)", shortcut: "Cmd/Ctrl+-" },
     CommandSpec { id: CommandId::ToggleEditorFont, label: "切换编辑器字体：等宽代码字体 / 系统字体", shortcut: "" },
     CommandSpec { id: CommandId::CycleTabStyle, label: "切换 Tab 缩进风格（4空格 / 2空格 / 制表符）", shortcut: "" },
-    CommandSpec { id: CommandId::ToggleTheme, label: "切换浅色 / 深色主题 (Toggle Theme)", shortcut: "" },
+    CommandSpec { id: CommandId::ToggleTheme, label: "切换界面主题：Tokyo Dark / One Dark / GitHub Light / Warm Paper", shortcut: "" },
     CommandSpec { id: CommandId::ToggleCompactToolbar, label: "显示 / 隐藏紧凑工具栏 (Toggle Toolbar)", shortcut: "" },
     CommandSpec { id: CommandId::ToggleWordWrap, label: "切换自动换行 (Toggle Word Wrap)", shortcut: "" },
     CommandSpec { id: CommandId::CycleEncoding, label: "切换文档编码 (Cycle Encoding)", shortcut: "" },
@@ -568,6 +573,7 @@ pub struct AppState {
     pub workspace_root: Option<PathBuf>,
     pub workspace_tree: Vec<TreeEntry>,
     pub collapsed_dirs: HashSet<PathBuf>,
+    pub sidebar_filter: String,
     pub folder_search_query: String,
     pub folder_search_hits: Vec<FolderSearchHit>,
     pub folder_search_summary: String,
@@ -580,6 +586,7 @@ pub struct AppState {
     pub markdown_preview: markdown::Content,
     pub markdown_outline: Vec<MarkdownHeading>,
     pub show_settings: bool,
+    pub show_shortcuts: bool,
     pub show_goto_line: bool,
     pub goto_line_input: String,
     pub show_command_palette: bool,
@@ -640,6 +647,7 @@ impl AppState {
             workspace_root: None,
             workspace_tree: Vec::new(),
             collapsed_dirs: HashSet::new(),
+            sidebar_filter: String::new(),
             folder_search_query: String::new(),
             folder_search_hits: Vec::new(),
             folder_search_summary: String::new(),
@@ -650,6 +658,7 @@ impl AppState {
             markdown_preview: markdown::Content::new(),
             markdown_outline: Vec::new(),
             show_settings: false,
+            show_shortcuts: false,
             show_goto_line: false,
             goto_line_input: String::new(),
             show_command_palette: false,
@@ -2597,7 +2606,9 @@ impl AppState {
             Message::OpenGotoLine => {
                 self.show_goto_line = true;
                 self.show_command_palette = false;
+                self.show_quick_open = false;
                 self.show_settings = false;
+                self.show_shortcuts = false;
                 self.goto_line_input.clear();
                 return operation::focus(goto_line_input_id());
             }
@@ -2799,6 +2810,9 @@ impl AppState {
                 if !self.collapsed_dirs.remove(&path) {
                     self.collapsed_dirs.insert(path);
                 }
+            }
+            Message::SidebarFilterChanged(q) => {
+                self.sidebar_filter = q;
             }
             Message::RefreshWorkspace => {
                 if let Some(root) = self.workspace_root.clone() {
@@ -3059,6 +3073,20 @@ impl AppState {
                 self.show_settings = !self.show_settings;
                 if self.show_settings {
                     self.show_command_palette = false;
+                    self.show_quick_open = false;
+                    self.show_shortcuts = false;
+                    self.show_goto_line = false;
+                    self.context_menu = None;
+                }
+            }
+            Message::ToggleShortcuts => {
+                self.show_shortcuts = !self.show_shortcuts;
+                if self.show_shortcuts {
+                    self.show_command_palette = false;
+                    self.show_quick_open = false;
+                    self.show_settings = false;
+                    self.show_goto_line = false;
+                    self.context_menu = None;
                 }
             }
             Message::AdjustFontSize(delta) => {
@@ -3236,11 +3264,14 @@ impl AppState {
                 let _ = self.config.save(&self.paths);
             }
             Message::ToggleTheme => {
-                self.config.theme = match self.config.theme {
-                    ThemePreference::Dark => ThemePreference::Light,
-                    ThemePreference::Light => ThemePreference::Dark,
-                };
+                self.config.theme = self.config.theme.next();
                 let _ = self.config.save(&self.paths);
+                self.status_toast = format!("主题已切换：{}", self.config.theme.display_name());
+            }
+            Message::SetTheme(pref) => {
+                self.config.theme = pref;
+                let _ = self.config.save(&self.paths);
+                self.status_toast = format!("主题已切换：{}", pref.display_name());
             }
             Message::ToggleCompactToolbar => {
                 self.config.show_compact_toolbar = !self.config.show_compact_toolbar;
@@ -3268,6 +3299,7 @@ impl AppState {
                 self.show_command_palette = !self.show_command_palette;
                 self.show_quick_open = false;
                 self.show_settings = false;
+                self.show_shortcuts = false;
                 self.show_goto_line = false;
                 self.context_menu = None;
                 self.command_query.clear();
@@ -3291,6 +3323,7 @@ impl AppState {
                 self.show_quick_open = !self.show_quick_open;
                 self.show_command_palette = false;
                 self.show_settings = false;
+                self.show_shortcuts = false;
                 self.show_goto_line = false;
                 self.context_menu = None;
                 self.quick_open_query.clear();
@@ -3424,6 +3457,7 @@ impl AppState {
                     CommandId::ToggleMarkdownPreview => Message::ToggleMarkdownPreview,
                     CommandId::OpenMarkdownOutline => Message::OpenMarkdownOutline,
                     CommandId::OpenSettings => Message::ToggleSettings,
+                    CommandId::ShowShortcuts => Message::ToggleShortcuts,
                     CommandId::ZoomIn => Message::AdjustFontSize(1.0),
                     CommandId::ZoomOut => Message::AdjustFontSize(-1.0),
                     CommandId::ToggleEditorFont => Message::ToggleEditorFont,
@@ -3463,6 +3497,8 @@ impl AppState {
                     self.show_quick_open = false;
                 } else if self.show_settings {
                     self.show_settings = false;
+                } else if self.show_shortcuts {
+                    self.show_shortcuts = false;
                 } else if self.show_goto_line {
                     self.show_goto_line = false;
                 } else if self.diff_view.is_some() {
@@ -3507,7 +3543,7 @@ impl AppState {
 }
 
 /// Fast fuzzy scoring for Quick Open (`Cmd/Ctrl+P`): exact substring > boundary subsequence > scattered subsequence.
-fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
+pub(crate) fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(10);
     }
@@ -3755,6 +3791,62 @@ mod tests {
         // Pressing Enter (`FindSubmit`) advances to match #2 instead of resetting to #1!
         let _ = app.update(Message::FindSubmit);
         assert_eq!(app.find_current_idx, Some(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn studio_themes_sidebar_filter_shortcuts_and_tab_cycle_work() {
+        let dir = std::env::temp_dir().join("nyanotepad_test_stage4_polish");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("alpha.rs");
+        let file_b = dir.join("beta.md");
+        std::fs::write(&file_a, "fn main() {}\n").unwrap();
+        std::fs::write(&file_b, "# Hello\n").unwrap();
+
+        let paths = DataPaths::resolve(Some(&dir.join("data")), None);
+        let mut app = AppState::new_with_paths(paths, false);
+
+        // 4 curated studio themes cycle cleanly & direct SetTheme persists
+        assert_eq!(app.config.theme, ThemePreference::Dark);
+        let _ = app.update(Message::ToggleTheme);
+        assert_eq!(app.config.theme, ThemePreference::OneDark);
+        let _ = app.update(Message::ToggleTheme);
+        assert_eq!(app.config.theme, ThemePreference::Light);
+        let _ = app.update(Message::ToggleTheme);
+        assert_eq!(app.config.theme, ThemePreference::WarmPaper);
+        let _ = app.update(Message::ToggleTheme);
+        assert_eq!(app.config.theme, ThemePreference::Dark);
+        let _ = app.update(Message::SetTheme(ThemePreference::OneDark));
+        assert_eq!(app.config.theme, ThemePreference::OneDark);
+
+        // Sidebar filter updates cleanly
+        let _ = app.update(Message::SidebarFilterChanged("alpha".into()));
+        assert_eq!(app.sidebar_filter, "alpha");
+
+        // Shortcuts cheat-sheet opens & DismissOverlays closes it cleanly
+        let _ = app.update(Message::ToggleShortcuts);
+        assert!(app.show_shortcuts);
+        let _ = app.update(Message::DismissOverlays);
+        assert!(!app.show_shortcuts);
+
+        // Open two files (first replaces empty untitled tab), cycle tabs, close clean tab, reopen with Cmd/Ctrl+Shift+T
+        let _ = app.update(Message::OpenPath(file_a.clone()));
+        assert_eq!(app.tabs.len(), 1);
+        let _ = app.update(Message::OpenPath(file_b.clone()));
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+        let _ = app.update(Message::CycleTab(1));
+        assert_eq!(app.active_tab, 0);
+        let _ = app.update(Message::CycleTab(-1));
+        assert_eq!(app.active_tab, 1);
+        let _ = app.update(Message::RequestCloseTab(1));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.closed_tabs_history.last(), Some(&file_b));
+        let _ = app.update(Message::ReopenClosedTab);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab().unwrap().doc.path(), Some(file_b.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
