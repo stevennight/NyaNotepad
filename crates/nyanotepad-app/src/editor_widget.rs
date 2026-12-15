@@ -525,7 +525,6 @@ struct CachedLine {
     /// Relative top Y from `text_area.y + TEXT_PAD_TOP` (before scroll fraction adjustment).
     base_y: f32,
     height: f32,
-    min_width: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -754,7 +753,6 @@ impl EditorWidgetState {
                 paragraph,
                 base_y: cur_y,
                 height: h,
-                min_width: min_bounds.width,
             });
             cur_y += h;
         }

@@ -1,4 +1,4 @@
-use iced::widget::{button, container, rule, scrollable, slider, text_editor, text_input, vertical_slider};
+use iced::widget::{button, container, rule, scrollable, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 use nyanotepad_core::session::ThemePreference;
 
@@ -289,50 +289,6 @@ pub fn custom_scrollable(p: Palette) -> impl Fn(&Theme, scrollable::Status) -> s
                 icon: p.text_muted,
             },
         }
-    }
-}
-
-pub fn custom_vertical_scrollbar(
-    p: Palette,
-) -> impl Fn(&Theme, vertical_slider::Status) -> vertical_slider::Style {
-    move |_theme, status| {
-        let thumb = match status {
-            vertical_slider::Status::Hovered | vertical_slider::Status::Dragged => p.accent,
-            _ => Color::from_rgba(p.text_muted.r, p.text_muted.g, p.text_muted.b, 0.55),
-        };
-        vertical_slider::Style {
-            rail: slider::Rail {
-                backgrounds: (
-                    Background::Color(Color::TRANSPARENT),
-                    Background::Color(Color::TRANSPARENT),
-                ),
-                width: 8.0,
-                border: Border::default(),
-            },
-            handle: slider::Handle {
-                shape: slider::HandleShape::Rectangle {
-                    width: 8,
-                    border_radius: 4.0.into(),
-                },
-                background: Background::Color(thumb),
-                border_width: 0.0,
-                border_color: Color::TRANSPARENT,
-            },
-        }
-    }
-}
-
-pub fn seamless_editor(p: Palette) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
-    move |_theme, _status| text_editor::Style {
-        background: Background::Color(p.editor_bg),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 0.0.into(),
-        },
-        placeholder: p.text_muted,
-        value: p.text_primary,
-        selection: p.accent_soft,
     }
 }
 

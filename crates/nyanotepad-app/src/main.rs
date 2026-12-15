@@ -1,4 +1,3 @@
-#[allow(dead_code)]
 mod editor_widget;
 mod icons;
 mod state;
@@ -36,7 +35,7 @@ fn subscription(state: &AppState) -> Subscription<Message> {
     }
 }
 
-fn filter_event(ev: Event, _status: event::Status, win_id: window::Id) -> Option<Message> {
+fn filter_event(ev: Event, status: event::Status, win_id: window::Id) -> Option<Message> {
     match ev {
         Event::Window(window::Event::CloseRequested) => Some(Message::AppCloseRequested(win_id)),
         Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
@@ -45,43 +44,56 @@ fn filter_event(ev: Event, _status: event::Status, win_id: window::Id) -> Option
         Event::Window(window::Event::FileDropped(path)) => Some(Message::OpenPath(path)),
         Event::Keyboard(keyboard::Event::KeyPressed {
             key, modifiers, ..
-        }) => map_shortcut(&key, modifiers, false),
+        }) => map_shortcut(&key, modifiers, false, status, win_id),
         _ => None,
     }
 }
 
 fn filter_event_with_palette(
     ev: Event,
-    _status: event::Status,
+    status: event::Status,
     win_id: window::Id,
 ) -> Option<Message> {
     match ev {
         Event::Window(window::Event::CloseRequested) => Some(Message::AppCloseRequested(win_id)),
+        Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
+        Event::Window(window::Event::FileHovered(path)) => Some(Message::FileHovered(path)),
+        Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft),
+        Event::Window(window::Event::FileDropped(path)) => Some(Message::OpenPath(path)),
         Event::Keyboard(keyboard::Event::KeyPressed {
             key, modifiers, ..
-        }) => map_shortcut(&key, modifiers, true),
+        }) => map_shortcut(&key, modifiers, true, status, win_id),
         _ => None,
     }
 }
 
-fn map_shortcut(key: &Key, modifiers: Modifiers, palette_open: bool) -> Option<Message> {
+fn map_shortcut(
+    key: &Key,
+    modifiers: Modifiers,
+    palette_open: bool,
+    status: event::Status,
+    win_id: window::Id,
+) -> Option<Message> {
     let cmd = modifiers.command();
+    let captured = status == event::Status::Captured;
+
     match key {
         Key::Named(keyboard::key::Named::Escape) => Some(Message::DismissOverlays),
+        Key::Named(keyboard::key::Named::F3) if !cmd => {
+            if modifiers.shift() {
+                Some(Message::FindPrevMatch)
+            } else {
+                Some(Message::FindNextMatch)
+            }
+        }
         Key::Named(keyboard::key::Named::ArrowDown) if palette_open && !cmd => {
             Some(Message::CommandPaletteMove(1))
         }
         Key::Named(keyboard::key::Named::ArrowUp) if palette_open && !cmd => {
             Some(Message::CommandPaletteMove(-1))
         }
-        Key::Named(keyboard::key::Named::Enter) if palette_open && !cmd => {
+        Key::Named(keyboard::key::Named::Enter) if palette_open && !cmd && !captured => {
             Some(Message::CommandPaletteExecuteSelected)
-        }
-        Key::Named(keyboard::key::Named::PageDown) if !cmd && !palette_open => {
-            Some(Message::LargePageStep(32768))
-        }
-        Key::Named(keyboard::key::Named::PageUp) if !cmd && !palette_open => {
-            Some(Message::LargePageStep(-32768))
         }
         Key::Character(c) if cmd => {
             let lower = c.to_ascii_lowercase();
@@ -90,12 +102,14 @@ fn map_shortcut(key: &Key, modifiers: Modifiers, palette_open: bool) -> Option<M
                     "p" => Some(Message::ToggleCommandPalette),
                     "s" => Some(Message::SaveAsActive),
                     "f" => Some(Message::OpenFolderSearch),
-                    "d" => Some(Message::DuplicateCurrentLine),
-                    "k" => Some(Message::DeleteCurrentLine),
+                    "d" if !captured => Some(Message::DuplicateCurrentLine),
+                    "k" if !captured => Some(Message::DeleteCurrentLine),
+                    "z" if !captured => Some(Message::RedoActive),
                     _ => None,
                 }
             } else {
                 match lower.as_str() {
+                    "q" => Some(Message::AppCloseRequested(win_id)),
                     "n" => Some(Message::NewTab),
                     "o" => Some(Message::OpenFileDialog),
                     "s" => Some(Message::SaveActive),
@@ -107,6 +121,8 @@ fn map_shortcut(key: &Key, modifiers: Modifiers, palette_open: bool) -> Option<M
                     "d" => Some(Message::CompareActiveWithDisk),
                     "\\" => Some(Message::ToggleSplitView),
                     "," => Some(Message::ToggleSettings),
+                    "z" if !captured => Some(Message::UndoActive),
+                    "y" if !captured => Some(Message::RedoActive),
                     "=" | "+" => Some(Message::AdjustFontSize(1.0)),
                     "-" => Some(Message::AdjustFontSize(-1.0)),
                     "1" => Some(Message::SelectTab(0)),
@@ -144,6 +160,7 @@ impl AppState {
     }
 
     pub fn boot() -> (Self, Task<Message>) {
-        (Self::new_and_restore(), Task::none())
+        let state = Self::new_and_restore();
+        (state, iced::widget::operation::focus(state::primary_editor_id()))
     }
 }

@@ -1,4 +1,5 @@
-use iced::widget::{Id, markdown, operation, scrollable, text_editor};
+use crate::editor_widget::{ClickKind, EditorCommand, EditorPaneState, MoveKind};
+use iced::widget::{Id, markdown, operation};
 use iced::{Task, window};
 use nyanotepad_core::Document;
 use nyanotepad_core::checkpoint::{
@@ -14,56 +15,48 @@ use nyanotepad_core::markdown::{
 use nyanotepad_core::paths::DataPaths;
 use nyanotepad_core::search::{
     FolderSearchHit, SearchMatch, SearchOptions, TreeEntry, list_workspace_tree,
-    replace_all_in_str, search_directory, search_document,
+    replace_all_in_document, search_directory, search_document,
 };
 use nyanotepad_core::session::{
-    AppConfig, SessionSnapshot, SessionTabRecord, ThemePreference, read_draft_file,
-    remove_draft_file, write_draft_file,
+    AppConfig, EditorFontPreference, SessionSnapshot, SessionTabRecord, ThemePreference,
+    read_draft_file, remove_draft_file, write_draft_file,
 };
 use nyanotepad_core::source::PagedFileSource;
 use nyanotepad_core::text_tools::{TextTransform, apply_transform};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Threshold above which a file opens in O(1) Sliding-Window Editable Mode (4 MiB).
-pub const LARGE_FILE_THRESHOLD: u64 = 4 * 1024 * 1024;
-/// Active editable window size for multi-MB/GB files (~64 KiB, ~400-600 lines).
-pub const LARGE_WINDOW_BYTES: usize = 64 * 1024;
+/// Soft limit for full-text in-memory helpers (Markdown preview, text tools, line-by-line text diff).
+/// Files above this threshold remain 100% editable in O(1) virtual viewport with bounded memory.
+pub const FULL_TEXT_TOOL_LIMIT: usize = 8 * 1024 * 1024;
 
-pub fn editor_scroll_id() -> Id {
-    Id::new("main_editor_vscroll")
+pub fn primary_editor_id() -> Id {
+    Id::new("primary_virtual_editor")
 }
 
-pub enum TabViewMode {
-    Normal { content: text_editor::Content },
-    LargeVirtual {
-        content: text_editor::Content,
-        window_start_byte: u64,
-        window_orig_byte_len: u64,
-        window_dirty: bool,
-        approx_start_line: u64,
-        scroll_ratio: f64,
-        last_read_us: u128,
-        last_slide_at: Option<Instant>,
-    },
+pub fn split_editor_id() -> Id {
+    Id::new("split_virtual_editor")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneTarget {
+    Primary,
+    Split,
 }
 
 pub struct DocumentTab {
     pub id: String,
     pub title: String,
     pub doc: Document,
-    pub mode: TabViewMode,
+    pub pane: EditorPaneState,
     pub dirty: bool,
     pub external_change_pending: bool,
     pub tail_mode: bool,
     pub draft_file: Option<String>,
+    pub wal_file: Option<String>,
 }
 
 impl DocumentTab {
-    pub fn is_large_mode(&self) -> bool {
-        matches!(self.mode, TabViewMode::LargeVirtual { .. })
-    }
-
     pub fn syntax_extension(&self) -> &str {
         self.doc
             .path()
@@ -76,169 +69,33 @@ impl DocumentTab {
         is_markdown_extension(self.syntax_extension())
     }
 
-    pub fn commit_large_window_if_dirty(&mut self) -> Result<(), String> {
-        if let TabViewMode::LargeVirtual {
-            content,
-            window_start_byte,
-            window_orig_byte_len,
-            window_dirty,
-            ..
-        } = &mut self.mode
-            && *window_dirty
-        {
-            let edited = content.text();
-            let new_len = self
-                .doc
-                .commit_editable_window(*window_start_byte, *window_orig_byte_len, &edited)
-                .map_err(|e| e.to_string())?;
-            *window_orig_byte_len = new_len;
-            *window_dirty = false;
-        }
+    pub fn is_large_file(&self) -> bool {
+        self.doc.total_bytes() > FULL_TEXT_TOOL_LIMIT as u64
+    }
+
+    /// Jump cursor and viewport to a 1-based line number in O(log C + local scan) for ANY file size.
+    pub fn jump_to_line(&mut self, line_1based: u64) -> Result<(), String> {
+        let target_0 = line_1based.saturating_sub(1);
+        let off = self
+            .doc
+            .byte_offset_of_line(line_1based.max(1))
+            .map_err(|e| e.to_string())?;
+        self.pane.cursor_byte = off;
+        self.pane.anchor_byte = None;
+        self.pane.preferred_col = None;
+        self.pane.center_on_line(&self.doc, target_0);
         Ok(())
     }
 
-    pub fn refresh_large_viewport(&mut self) {
-        let _ = self.commit_large_window_if_dirty();
-        let ratio = match &self.mode {
-            TabViewMode::LargeVirtual { scroll_ratio, .. } => *scroll_ratio,
-            _ => return,
-        };
-        let t0 = Instant::now();
-        let total = self.doc.total_bytes();
-        let approx_off = ((total as f64) * ratio.clamp(0.0, 1.0)) as u64;
-        // If near the very end, back up by half a window so the last screen is full
-        let target_off = if ratio >= 0.995 {
-            total.saturating_sub((LARGE_WINDOW_BYTES / 2) as u64)
-        } else {
-            approx_off
-        };
-
-        if let Ok(win) = self.doc.read_editable_window(target_off, LARGE_WINDOW_BYTES)
-            && let TabViewMode::LargeVirtual {
-                content,
-                window_start_byte,
-                window_orig_byte_len,
-                window_dirty,
-                approx_start_line,
-                last_read_us,
-                ..
-            } = &mut self.mode
-        {
-            *content = text_editor::Content::with_text(&win.text_lf);
-            *window_start_byte = win.start_byte;
-            *window_orig_byte_len = win.byte_len;
-            *window_dirty = false;
-            *approx_start_line = win.approx_start_line;
-            *last_read_us = t0.elapsed().as_micros();
-        }
-    }
-
-    /// Seamlessly slide the large-file editing window forward (`+1`) or backward (`-1`)
-    /// by half a window (`32 KiB`) with 50% overlap when the real scrollable reaches an edge.
-    pub fn slide_large_window(&mut self, forward: bool) -> bool {
-        let total = self.doc.total_bytes();
-        let (cur_start, cur_len) = match &self.mode {
-            TabViewMode::LargeVirtual {
-                window_start_byte,
-                window_orig_byte_len,
-                ..
-            } => (*window_start_byte, *window_orig_byte_len),
-            _ => return false,
-        };
-
-        let half = (LARGE_WINDOW_BYTES / 2) as u64;
-        let next_off = if forward {
-            if cur_start + cur_len >= total {
-                return false;
-            }
-            (cur_start + half).min(total.saturating_sub(1))
-        } else {
-            if cur_start == 0 {
-                return false;
-            }
-            cur_start.saturating_sub(half)
-        };
-
-        let _ = self.commit_large_window_if_dirty();
-        let t0 = Instant::now();
-        let Ok(win) = self.doc.read_editable_window(next_off, LARGE_WINDOW_BYTES) else {
-            return false;
-        };
-
-        if let TabViewMode::LargeVirtual {
-            content,
-            window_start_byte,
-            window_orig_byte_len,
-            window_dirty,
-            approx_start_line,
-            scroll_ratio,
-            last_read_us,
-            last_slide_at,
-        } = &mut self.mode
-        {
-            *content = text_editor::Content::with_text(&win.text_lf);
-            *window_start_byte = win.start_byte;
-            *window_orig_byte_len = win.byte_len;
-            *window_dirty = false;
-            *approx_start_line = win.approx_start_line;
-            *scroll_ratio = if total > 0 {
-                (win.start_byte as f64 / total as f64).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            *last_read_us = t0.elapsed().as_micros();
-            *last_slide_at = Some(Instant::now());
-            return true;
-        }
-        false
-    }
-
-    /// Jump cursor and viewport to a 1-based line number in BOTH Normal and LargeVirtual modes.
-    /// Returns the relative Y scroll ratio (`0.0..=1.0`) for `operation::snap_to`.
-    pub fn jump_to_line(&mut self, line_1based: u64) -> Result<f32, String> {
-        let target_line = line_1based.max(1);
-        if self.is_large_mode() {
-            let off = self
-                .doc
-                .byte_offset_of_line(target_line)
-                .map_err(|e| e.to_string())?;
-            self.jump_to_byte_offset(off);
-            if let TabViewMode::LargeVirtual {
-                approx_start_line, ..
-            } = &mut self.mode
-            {
-                *approx_start_line = target_line;
-            }
-            return Ok(0.0);
-        }
-
-        if let TabViewMode::Normal { content } = &mut self.mode {
-            let total_lines = content.line_count().max(1);
-            let max_idx = total_lines.saturating_sub(1);
-            let target_idx = (target_line as usize).saturating_sub(1).min(max_idx);
-            content.perform(text_editor::Action::Move(
-                text_editor::Motion::DocumentStart,
-            ));
-            for _ in 0..target_idx {
-                content.perform(text_editor::Action::Move(text_editor::Motion::Down));
-            }
-            let ratio = if max_idx > 0 {
-                (target_idx as f32 / max_idx as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            return Ok(ratio);
-        }
-        Ok(0.0)
-    }
-
-    pub fn jump_to_byte_offset(&mut self, byte_offset: u64) {
-        let _ = self.commit_large_window_if_dirty();
-        let total = self.doc.total_bytes().max(1);
-        if let TabViewMode::LargeVirtual { scroll_ratio, .. } = &mut self.mode {
-            *scroll_ratio = (byte_offset as f64 / total as f64).clamp(0.0, 1.0);
-        }
-        self.refresh_large_viewport();
+    /// Jump cursor and viewport to an exact byte range (e.g. search match) and select it.
+    pub fn jump_to_byte_range(&mut self, start_byte: u64, byte_len: usize) {
+        let start = start_byte.clamp(self.doc.content_start_byte(), self.doc.total_bytes());
+        let end = (start + byte_len as u64).min(self.doc.total_bytes());
+        self.pane.anchor_byte = if end > start { Some(start) } else { None };
+        self.pane.cursor_byte = end;
+        self.pane.preferred_col = None;
+        let (line_0, _, _) = self.pane.cursor_line_col(&self.doc);
+        self.pane.center_on_line(&self.doc, line_0);
     }
 }
 
@@ -291,10 +148,10 @@ pub enum Message {
     SaveActive,
     SaveAsActive,
 
-    EditorAction(text_editor::Action),
-    LargeScrollChanged(f64),
-    LargeViewportScrolled(f32),
-    LargePageStep(i64),
+    // Unified VirtualCodeEditor commands
+    EditorCmd(PaneTarget, EditorCommand),
+    UndoActive,
+    RedoActive,
 
     // Go to Line
     OpenGotoLine,
@@ -302,7 +159,7 @@ pub enum Message {
     SubmitGotoLine,
     JumpToLine(u64),
 
-    // Phase 1: Find & Replace
+    // Find & Replace
     OpenFindBar(bool),
     CloseFindBar,
     FindQueryChanged(String),
@@ -313,12 +170,13 @@ pub enum Message {
     RunFindInActive,
     FindNextMatch,
     FindPrevMatch,
+    ReplaceCurrentMatch,
     RunReplaceAllInActive,
     JumpToSearchMatch(usize),
     DuplicateCurrentLine,
     DeleteCurrentLine,
 
-    // Phase 1: Sidebar & Folder Search
+    // Sidebar & Folder Search
     ToggleSidebar,
     SwitchSidebarMode(SidebarMode),
     OpenFolderSearch,
@@ -326,14 +184,14 @@ pub enum Message {
     RunFolderSearch,
     OpenFolderHit(PathBuf, u64, usize),
 
-    // Phase 1: Split View
+    // Split View (True Editable Dual Pane!)
     ToggleSplitView,
     SelectSplitTab(usize),
 
-    // Phase 1: Text Tools
+    // Text Tools
     ApplyTextTool(TextTransform),
 
-    // Phase 2: Diff, Checkpoints, Tail
+    // Diff, Checkpoints, Tail
     CompareActiveWithDisk,
     CompareActiveWithSplit,
     ToggleDiffContextOnly,
@@ -346,12 +204,14 @@ pub enum Message {
     ToggleTailMode,
     TailTick,
 
-    // Phase 3: Markdown, Settings, Font Zoom
+    // Markdown, Settings, Font & Tab preferences
     ToggleMarkdownPreview,
     OpenMarkdownOutline,
     MarkdownLinkClicked(markdown::Uri),
     ToggleSettings,
     AdjustFontSize(f32),
+    ToggleEditorFont,
+    CycleTabStyle,
     PickCustomDataDir,
     ResetCustomDataDir,
 
@@ -391,6 +251,8 @@ pub enum CommandId {
     OpenFolder,
     Save,
     SaveAs,
+    Undo,
+    Redo,
     Find,
     Replace,
     GotoLine,
@@ -407,6 +269,8 @@ pub enum CommandId {
     OpenSettings,
     ZoomIn,
     ZoomOut,
+    ToggleEditorFont,
+    CycleTabStyle,
     ToggleTheme,
     ToggleCompactToolbar,
     ToggleWordWrap,
@@ -438,12 +302,14 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: CommandId::OpenFolder, label: "打开文件夹工作区 (Open Folder)", shortcut: "" },
     CommandSpec { id: CommandId::Save, label: "保存当前文件 (Save)", shortcut: "Cmd/Ctrl+S" },
     CommandSpec { id: CommandId::SaveAs, label: "另存为 (Save As)", shortcut: "Cmd/Ctrl+Shift+S" },
+    CommandSpec { id: CommandId::Undo, label: "撤销 (Undo)", shortcut: "Cmd/Ctrl+Z" },
+    CommandSpec { id: CommandId::Redo, label: "重做 (Redo)", shortcut: "Cmd/Ctrl+Shift+Z" },
     CommandSpec { id: CommandId::Find, label: "查找 (Find in File)", shortcut: "Cmd/Ctrl+F" },
     CommandSpec { id: CommandId::Replace, label: "查找并替换 (Find & Replace)", shortcut: "Cmd/Ctrl+H" },
     CommandSpec { id: CommandId::GotoLine, label: "跳转到指定行号 (Go to Line)", shortcut: "Cmd/Ctrl+G" },
     CommandSpec { id: CommandId::FolderSearch, label: "在文件夹中搜索 (Search in Folder)", shortcut: "Cmd/Ctrl+Shift+F" },
     CommandSpec { id: CommandId::ToggleSidebar, label: "显示 / 隐藏左侧边栏 (Toggle Sidebar)", shortcut: "Cmd/Ctrl+B" },
-    CommandSpec { id: CommandId::ToggleSplitView, label: "开启 / 关闭左右分屏 (Toggle Split View)", shortcut: "Cmd/Ctrl+\\" },
+    CommandSpec { id: CommandId::ToggleSplitView, label: "开启 / 关闭双栏可编辑分屏 (Toggle Split View)", shortcut: "Cmd/Ctrl+\\" },
     CommandSpec { id: CommandId::CompareWithDisk, label: "差异对比：当前编辑 vs 磁盘原文件 (Diff vs Disk)", shortcut: "Cmd/Ctrl+D" },
     CommandSpec { id: CommandId::CompareWithSplit, label: "差异对比：当前标签 vs 分屏标签 (Diff vs Split)", shortcut: "" },
     CommandSpec { id: CommandId::OpenHistory, label: "查看历史存档点面板 (Checkpoint History)", shortcut: "" },
@@ -454,6 +320,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: CommandId::OpenSettings, label: "打开设置与数据目录配置 (Settings)", shortcut: "Cmd/Ctrl+," },
     CommandSpec { id: CommandId::ZoomIn, label: "放大编辑器字号 (Zoom In)", shortcut: "Cmd/Ctrl++" },
     CommandSpec { id: CommandId::ZoomOut, label: "缩小编辑器字号 (Zoom Out)", shortcut: "Cmd/Ctrl+-" },
+    CommandSpec { id: CommandId::ToggleEditorFont, label: "切换编辑器字体：等宽代码字体 / 系统字体", shortcut: "" },
+    CommandSpec { id: CommandId::CycleTabStyle, label: "切换 Tab 缩进风格（4空格 / 2空格 / 制表符）", shortcut: "" },
     CommandSpec { id: CommandId::ToggleTheme, label: "切换浅色 / 深色主题 (Toggle Theme)", shortcut: "" },
     CommandSpec { id: CommandId::ToggleCompactToolbar, label: "显示 / 隐藏紧凑工具栏 (Toggle Toolbar)", shortcut: "" },
     CommandSpec { id: CommandId::ToggleWordWrap, label: "切换自动换行 (Toggle Word Wrap)", shortcut: "" },
@@ -478,9 +346,15 @@ pub struct AppState {
     pub config: AppConfig,
     pub tabs: Vec<DocumentTab>,
     pub active_tab: usize,
+    pub active_pane: PaneTarget,
     pub split_tab: Option<usize>,
+    pub split_pane: EditorPaneState,
     pub untitled_counter: usize,
     pub status_toast: String,
+
+    // Typing coalescing for clean word-level Undo
+    last_edit_at: Option<Instant>,
+    edit_burst_id: u64,
 
     // Find & Replace state
     pub show_find_bar: bool,
@@ -503,7 +377,7 @@ pub struct AppState {
     pub folder_search_hits: Vec<FolderSearchHit>,
     pub folder_search_summary: String,
 
-    // Overlays & Phase 2/3 Diff / History / Markdown / Settings
+    // Overlays & Diff / History / Markdown / Settings
     pub diff_view: Option<DiffViewState>,
     pub checkpoints: Vec<CheckpointEntry>,
     pub checkpoint_label_input: String,
@@ -531,9 +405,13 @@ impl AppState {
             config,
             tabs: Vec::new(),
             active_tab: 0,
+            active_pane: PaneTarget::Primary,
             split_tab: None,
+            split_pane: EditorPaneState::default(),
             untitled_counter: 1,
             status_toast: "已保护 ✓".into(),
+            last_edit_at: None,
+            edit_burst_id: 1,
             show_find_bar: false,
             show_replace_row: false,
             find_query: String::new(),
@@ -592,6 +470,21 @@ impl AppState {
         self.tabs.get_mut(self.active_tab)
     }
 
+    pub fn focused_tab_index(&self) -> usize {
+        match self.active_pane {
+            PaneTarget::Primary => self.active_tab,
+            PaneTarget::Split => self.split_tab.unwrap_or(self.active_tab),
+        }
+    }
+
+    pub fn indent_unit(&self) -> String {
+        if self.config.use_spaces_for_tab {
+            " ".repeat(self.config.tab_width.clamp(2, 8))
+        } else {
+            "\t".to_string()
+        }
+    }
+
     pub fn filtered_commands(&self) -> Vec<&'static CommandSpec> {
         let q = self.command_query.trim().to_ascii_lowercase();
         COMMANDS
@@ -620,10 +513,7 @@ impl AppState {
     fn refresh_markdown_views(&mut self) {
         let text = self
             .active_tab()
-            .and_then(|t| match &t.mode {
-                TabViewMode::Normal { content, .. } => Some(content.text()),
-                TabViewMode::LargeVirtual { .. } => None,
-            })
+            .and_then(|t| t.doc.read_all_for_display(FULL_TEXT_TOOL_LIMIT).ok().flatten())
             .unwrap_or_default();
         self.markdown_outline = extract_markdown_outline(&text);
         if self.show_markdown_preview {
@@ -646,16 +536,16 @@ impl AppState {
             id: Self::next_id(),
             title,
             doc: Document::new_untitled(),
-            mode: TabViewMode::Normal {
-                content: text_editor::Content::new(),
-            },
+            pane: EditorPaneState::default(),
             dirty: false,
             external_change_pending: false,
             tail_mode: false,
             draft_file: None,
+            wal_file: None,
         };
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
+        self.active_pane = PaneTarget::Primary;
     }
 
     fn open_folder(&mut self, dir: PathBuf) {
@@ -689,6 +579,7 @@ impl AppState {
             .position(|t| t.doc.path().is_some_and(|p| p == path))
         {
             self.active_tab = idx;
+            self.active_pane = PaneTarget::Primary;
             return;
         }
 
@@ -702,41 +593,21 @@ impl AppState {
                     .unwrap_or("未命名")
                     .to_string();
 
-                let mode = if doc.total_bytes() > LARGE_FILE_THRESHOLD {
-                    TabViewMode::LargeVirtual {
-                        content: text_editor::Content::new(),
-                        window_start_byte: 0,
-                        window_orig_byte_len: 0,
-                        window_dirty: false,
-                        approx_start_line: 1,
-                        scroll_ratio: 0.0,
-                        last_read_us: 0,
-                        last_slide_at: None,
-                    }
-                } else {
-                    let text = doc
-                        .read_all_for_display(LARGE_FILE_THRESHOLD as usize)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    TabViewMode::Normal {
-                        content: text_editor::Content::with_text(&text),
-                    }
-                };
+                let start_byte = doc.content_start_byte();
+                let mut pane = EditorPaneState::default();
+                pane.cursor_byte = start_byte;
 
-                let mut tab = DocumentTab {
+                let tab = DocumentTab {
                     id: Self::next_id(),
                     title,
                     doc,
-                    mode,
+                    pane,
                     dirty: false,
                     external_change_pending: false,
                     tail_mode: false,
                     draft_file: None,
+                    wal_file: None,
                 };
-                if tab.is_large_mode() {
-                    tab.refresh_large_viewport();
-                }
 
                 if self.tabs.len() == 1
                     && self.tabs[0].doc.path().is_none()
@@ -750,6 +621,11 @@ impl AppState {
                     self.active_tab = self.tabs.len() - 1;
                 }
 
+                self.active_pane = PaneTarget::Primary;
+                self.find_matches.clear();
+                self.find_current_idx = None;
+                self.refresh_checkpoints();
+                self.refresh_markdown_views();
                 self.status_toast = format!("打开耗时 {open_ms:.2} ms | 已保护 ✓");
                 self.persist_session();
             }
@@ -779,18 +655,12 @@ impl AppState {
             return false;
         };
 
-        if let TabViewMode::Normal { content, .. } = &tab.mode {
-            let text = content.text();
-            // Auto-create lightweight checkpoint before overwriting on Save
+        // Lightweight auto-checkpoint before save for normal-sized files (<= 8 MiB)
+        if !tab.is_large_file()
+            && let Ok(Some(text)) = tab.doc.read_all_for_display(FULL_TEXT_TOOL_LIMIT)
+        {
             let key = document_key(tab.doc.path().or(Some(target.as_path())), &tab.id);
             let _ = create_checkpoint(&self.paths, &key, "保存前自动存档", false, text.as_bytes());
-            if let Err(e) = tab.doc.replace_all_from_editor_text(&text) {
-                self.status_toast = format!("编码检查失败: {e}");
-                return false;
-            }
-        } else if let Err(e) = tab.commit_large_window_if_dirty() {
-            self.status_toast = format!("大文件窗口回写失败: {e}");
-            return false;
         }
 
         match tab.doc.save_as(&target) {
@@ -802,10 +672,15 @@ impl AppState {
                     .to_string();
                 tab.dirty = false;
                 tab.external_change_pending = false;
+                tab.pane.clamp_to_doc(&tab.doc);
                 if let Some(df) = tab.draft_file.take() {
                     remove_draft_file(&self.paths, &df);
                 }
+                if let Some(wf) = tab.wal_file.take() {
+                    remove_draft_file(&self.paths, &wf);
+                }
                 self.status_toast = format!("已安全保存 ({bytes} B) ✓");
+                self.refresh_checkpoints();
                 self.persist_session();
                 true
             }
@@ -824,6 +699,9 @@ impl AppState {
         if let Some(df) = removed.draft_file {
             remove_draft_file(&self.paths, &df);
         }
+        if let Some(wf) = removed.wal_file {
+            remove_draft_file(&self.paths, &wf);
+        }
         if self.tabs.is_empty() {
             self.create_untitled_tab();
             self.split_tab = None;
@@ -834,6 +712,7 @@ impl AppState {
             if let Some(st) = self.split_tab {
                 if st == idx {
                     self.split_tab = None;
+                    self.active_pane = PaneTarget::Primary;
                 } else if st > idx {
                     self.split_tab = Some(st - 1);
                 }
@@ -842,39 +721,25 @@ impl AppState {
         self.persist_session();
     }
 
-    fn persist_tab_draft(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return;
-        };
-        if let TabViewMode::Normal { content, .. } = &tab.mode {
-            let filename = tab
-                .draft_file
-                .get_or_insert_with(|| format!("{}.draft", tab.id))
-                .clone();
-            let text = content.text();
-            if write_draft_file(&self.paths, &filename, text.as_bytes()).is_ok() {
-                self.status_toast = "草稿已自动保护 ✓".into();
-            }
-        }
-    }
-
     pub fn persist_session(&mut self) {
         let mut records = Vec::with_capacity(self.tabs.len());
         for tab in &mut self.tabs {
-            if tab.dirty
-                && let TabViewMode::Normal { content, .. } = &tab.mode
+            // Flush draft for small dirty files (Step 5 replaces this with incremental CRC32 WAL for all sizes!)
+            if tab.dirty && !tab.is_large_file()
+                && let Ok(raw) = tab
+                    .doc
+                    .buffer()
+                    .read_range(0, tab.doc.total_bytes() as usize)
             {
                 let filename = tab
                     .draft_file
                     .get_or_insert_with(|| format!("{}.draft", tab.id))
                     .clone();
-                let _ = write_draft_file(&self.paths, &filename, content.text().as_bytes());
+                let _ = write_draft_file(&self.paths, &filename, &raw);
             }
 
-            let scroll_ratio = match &tab.mode {
-                TabViewMode::LargeVirtual { scroll_ratio, .. } => *scroll_ratio,
-                TabViewMode::Normal { .. } => 0.0,
-            };
+            let total_lines = tab.doc.estimated_total_lines().max(1);
+            let scroll_ratio = (tab.pane.scroll_y_lines / total_lines as f64).clamp(0.0, 1.0);
 
             records.push(SessionTabRecord {
                 id: tab.id.clone(),
@@ -885,10 +750,10 @@ impl AppState {
                 dirty: tab.dirty,
                 scroll_ratio,
                 draft_file: tab.draft_file.clone(),
-                wal_file: None,
-                cursor_byte: 0,
-                top_line: 0,
-                scroll_x: 0.0,
+                wal_file: tab.wal_file.clone(),
+                cursor_byte: tab.pane.cursor_byte,
+                top_line: tab.pane.scroll_y_lines.floor().max(0.0) as u64,
+                scroll_x: tab.pane.scroll_x_px,
             });
         }
 
@@ -907,7 +772,7 @@ impl AppState {
         };
 
         for rec in snap.tabs {
-            let doc = if let Some(path) = &rec.file_path {
+            let mut doc = if let Some(path) = &rec.file_path {
                 match Document::open(path) {
                     Ok(mut d) => {
                         d.set_encoding(rec.encoding);
@@ -923,50 +788,38 @@ impl AppState {
                 d
             };
 
-            let mode = if doc.total_bytes() > LARGE_FILE_THRESHOLD {
-                TabViewMode::LargeVirtual {
-                    content: text_editor::Content::new(),
-                    window_start_byte: 0,
-                    window_orig_byte_len: 0,
-                    window_dirty: false,
-                    approx_start_line: 1,
-                    scroll_ratio: rec.scroll_ratio,
-                    last_read_us: 0,
-                    last_slide_at: None,
-                }
-            } else {
-                let restored_text = if let Some(df) = &rec.draft_file {
-                    read_draft_file(&self.paths, df)
-                        .ok()
-                        .and_then(|b| String::from_utf8(b).ok())
-                } else {
-                    None
-                }
-                .unwrap_or_else(|| {
-                    doc.read_all_for_display(LARGE_FILE_THRESHOLD as usize)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default()
-                });
-                TabViewMode::Normal {
-                    content: text_editor::Content::with_text(&restored_text),
-                }
-            };
+            if rec.dirty
+                && let Some(df) = &rec.draft_file
+                && let Ok(bytes) = read_draft_file(&self.paths, df)
+            {
+                let cur_len = doc.total_bytes();
+                let _ = doc.buffer_mut().apply_group(&[(0, cur_len, bytes)], 0, 0, None);
+                doc.buffer_mut().set_dirty(true);
+            }
 
-            let mut tab = DocumentTab {
+            let mut pane = EditorPaneState {
+                scroll_y_lines: rec.top_line as f64,
+                scroll_x_px: rec.scroll_x,
+                cursor_byte: rec.cursor_byte.max(doc.content_start_byte()),
+                ..Default::default()
+            };
+            if rec.top_line == 0 && rec.scroll_ratio > 0.0 {
+                let est = doc.estimated_total_lines().max(1) as f64;
+                pane.scroll_y_lines = (rec.scroll_ratio * est).clamp(0.0, est - 1.0);
+            }
+            pane.clamp_to_doc(&doc);
+
+            self.tabs.push(DocumentTab {
                 id: rec.id,
                 title: rec.title,
                 doc,
-                mode,
+                pane,
                 dirty: rec.dirty,
                 external_change_pending: false,
                 tail_mode: false,
                 draft_file: rec.draft_file,
-            };
-            if tab.is_large_mode() {
-                tab.refresh_large_viewport();
-            }
-            self.tabs.push(tab);
+                wal_file: rec.wal_file,
+            });
         }
 
         if !self.tabs.is_empty() {
@@ -986,23 +839,19 @@ impl AppState {
         }
     }
 
-    fn run_find_in_active(&mut self) {
+    fn run_find_in_active(&mut self, jump_to_first: bool) {
         let opts = self.current_search_options();
         if opts.query.is_empty() {
             self.find_matches.clear();
+            self.find_current_idx = None;
             self.find_truncated = false;
             return;
         }
         let t0 = Instant::now();
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+        let tab_idx = self.focused_tab_index();
+        let Some(tab) = self.tabs.get(tab_idx) else {
             return;
         };
-
-        // Sync normal mode text into doc buffer so streaming search sees latest edits
-        if let TabViewMode::Normal { content, .. } = &tab.mode {
-            let text = content.text();
-            let _ = tab.doc.replace_all_from_editor_text(&text);
-        }
 
         match search_document(&tab.doc, &opts) {
             Ok(report) => {
@@ -1021,12 +870,54 @@ impl AppState {
                     suffix,
                     ms
                 );
-                if self.find_current_idx.is_some() {
+                if jump_to_first && self.find_current_idx.is_some() {
                     let _ = self.update(Message::JumpToSearchMatch(0));
                 }
             }
             Err(e) => {
+                self.find_matches.clear();
+                self.find_current_idx = None;
                 self.status_toast = format!("查找表达式错误: {e}");
+            }
+        }
+    }
+
+    fn replace_current_match(&mut self) {
+        if self.find_query.is_empty() {
+            return;
+        }
+        if self.find_matches.is_empty() {
+            self.run_find_in_active(true);
+            return;
+        }
+        let idx = self.find_current_idx.unwrap_or(0);
+        let Some(m) = self.find_matches.get(idx).cloned() else {
+            return;
+        };
+        let replacement = self.replace_text.clone();
+        let tab_idx = self.focused_tab_index();
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let end = (m.byte_offset + m.byte_len as u64).min(tab.doc.total_bytes());
+        match tab
+            .doc
+            .apply_text_edit(m.byte_offset, end, &replacement, tab.pane.cursor_byte, None)
+        {
+            Ok((new_cur, _)) => {
+                tab.dirty = tab.doc.is_dirty();
+                tab.pane.cursor_byte = new_cur;
+                tab.pane.anchor_byte = None;
+                tab.pane.ensure_cursor_visible(&tab.doc, self.config.font_size, self.config.word_wrap);
+                self.run_find_in_active(false);
+                if !self.find_matches.is_empty() {
+                    let next_idx = idx.min(self.find_matches.len() - 1);
+                    let _ = self.update(Message::JumpToSearchMatch(next_idx));
+                }
+                self.status_toast = "已替换当前匹配 ✓".into();
+            }
+            Err(e) => {
+                self.status_toast = format!("替换失败: {e}");
             }
         }
     }
@@ -1034,58 +925,631 @@ impl AppState {
     fn run_replace_all_in_active(&mut self) {
         let opts = self.current_search_options();
         let replacement = self.replace_text.clone();
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+        let tab_idx = self.focused_tab_index();
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
             return;
         };
-        match &mut tab.mode {
-            TabViewMode::Normal { content, .. } => {
-                let text = content.text();
-                match replace_all_in_str(&text, &opts, &replacement) {
-                    Ok((new_text, count)) => {
-                        if count > 0 {
-                            *content = text_editor::Content::with_text(&new_text);
-                            tab.dirty = true;
-                            let idx = self.active_tab;
-                            self.persist_tab_draft(idx);
-                            self.find_matches.clear();
-                            self.status_toast = format!("已替换 {count} 处 ✓");
-                        } else {
-                            self.status_toast = "未找到可替换的匹配项".into();
-                        }
-                    }
-                    Err(e) => {
-                        self.status_toast = format!("替换失败: {e}");
-                    }
+        match replace_all_in_document(&mut tab.doc, &opts, &replacement) {
+            Ok((count, _)) => {
+                if count > 0 {
+                    tab.dirty = tab.doc.is_dirty();
+                    tab.pane.clamp_to_doc(&tab.doc);
+                    self.find_matches.clear();
+                    self.find_current_idx = None;
+                    self.status_toast = format!("已替换 {count} 处 ✓（可 Cmd/Ctrl+Z 一键撤销）");
+                } else {
+                    self.status_toast = "未找到可替换的匹配项".into();
                 }
             }
-            TabViewMode::LargeVirtual { .. } => {
-                self.status_toast = "超大文件暂仅支持流式查找跳转（流式替换将在 Phase 2 开放）".into();
+            Err(e) => {
+                self.status_toast = format!("替换失败: {e}");
             }
         }
     }
 
     fn apply_text_tool(&mut self, tool: TextTransform) {
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+        let tab_idx = self.focused_tab_index();
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
             return;
         };
-        match &mut tab.mode {
-            TabViewMode::Normal { content, .. } => {
-                let text = content.text();
-                match apply_transform(&text, tool) {
-                    Ok(transformed) => {
-                        *content = text_editor::Content::with_text(&transformed);
-                        tab.dirty = true;
-                        let idx = self.active_tab;
-                        self.persist_tab_draft(idx);
-                        self.status_toast = "文本工具处理完成 ✓".into();
+        if tab.is_large_file() {
+            self.status_toast = "整篇文本转换工具仅适用于 8 MiB 以内的文件".into();
+            return;
+        }
+        let Ok(Some(text)) = tab.doc.read_all_for_display(FULL_TEXT_TOOL_LIMIT) else {
+            return;
+        };
+        match apply_transform(&text, tool) {
+            Ok(transformed) => {
+                if let Err(e) = tab.doc.replace_all_from_editor_text(&transformed) {
+                    self.status_toast = format!("编码检查失败: {e}");
+                    return;
+                }
+                tab.dirty = tab.doc.is_dirty();
+                tab.pane.clamp_to_doc(&tab.doc);
+                self.status_toast = "文本工具处理完成 ✓（可 Cmd/Ctrl+Z 撤销）".into();
+            }
+            Err(e) => {
+                self.status_toast = e;
+            }
+        }
+    }
+
+    fn next_coalesce_key(&mut self, break_burst: bool) -> Option<u64> {
+        let now = Instant::now();
+        let expired = self
+            .last_edit_at
+            .map(|t| now.duration_since(t).as_millis() > 650)
+            .unwrap_or(true);
+        if break_burst || expired {
+            self.edit_burst_id = self.edit_burst_id.wrapping_add(1);
+        }
+        self.last_edit_at = Some(now);
+        if break_burst {
+            None
+        } else {
+            Some(self.edit_burst_id)
+        }
+    }
+
+    fn handle_editor_command(&mut self, target: PaneTarget, cmd: EditorCommand) {
+        let tab_idx = match target {
+            PaneTarget::Primary => self.active_tab,
+            PaneTarget::Split => match self.split_tab {
+                Some(i) if i < self.tabs.len() => i,
+                _ => return,
+            },
+        };
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+
+        // Handle Focus early without mutating buffer
+        if matches!(cmd, EditorCommand::Focus) {
+            self.active_pane = target;
+            return;
+        }
+
+        let font_size = self.config.font_size;
+        let word_wrap = self.config.word_wrap;
+        let indent_unit = self.indent_unit();
+        let coalesce_for_typing = match &cmd {
+            EditorCommand::InsertText(s) => {
+                let is_single_non_ws =
+                    s.chars().count() == 1 && !s.chars().next().unwrap_or(' ').is_whitespace();
+                self.next_coalesce_key(!is_single_non_ws)
+            }
+            EditorCommand::Backspace {
+                word: false,
+                to_line_start: false,
+            } => self.next_coalesce_key(false),
+            EditorCommand::InsertNewline
+            | EditorCommand::Paste(_)
+            | EditorCommand::Cut
+            | EditorCommand::Tab { .. }
+            | EditorCommand::Backspace { .. }
+            | EditorCommand::Delete { .. }
+            | EditorCommand::DuplicateLine
+            | EditorCommand::DeleteLine
+            | EditorCommand::Undo
+            | EditorCommand::Redo => self.next_coalesce_key(true),
+            _ => None,
+        };
+
+        let mut toast: Option<String> = None;
+        let mut did_edit = false;
+
+        // Split out borrows cleanly: Primary uses `tabs[tab_idx].pane`, Split uses `self.split_pane`
+        let tab = &mut self.tabs[tab_idx];
+        let pane: &mut EditorPaneState = match target {
+            PaneTarget::Primary => &mut tab.pane,
+            PaneTarget::Split => &mut self.split_pane,
+        };
+
+        match cmd {
+            EditorCommand::Focus => {}
+            EditorCommand::ViewportMetrics {
+                width,
+                height,
+                rows,
+                max_line_width,
+            } => {
+                pane.viewport_width = width;
+                pane.viewport_height = height;
+                pane.viewport_rows = rows;
+                pane.max_line_width = max_line_width;
+            }
+            EditorCommand::Scroll {
+                delta_lines,
+                delta_x_px,
+            } => {
+                let max_scroll = tab.doc.estimated_total_lines().saturating_sub(1) as f64;
+                pane.scroll_y_lines = (pane.scroll_y_lines + delta_lines).clamp(0.0, max_scroll);
+                if !word_wrap {
+                    let max_sx = (pane.max_line_width + 80.0 - pane.viewport_width).max(0.0);
+                    pane.scroll_x_px = (pane.scroll_x_px + delta_x_px).clamp(0.0, max_sx);
+                } else {
+                    pane.scroll_x_px = 0.0;
+                }
+            }
+            EditorCommand::ScrollToLine(line) => {
+                let max_scroll = tab.doc.estimated_total_lines().saturating_sub(1) as f64;
+                pane.scroll_y_lines = line.clamp(0.0, max_scroll);
+            }
+            EditorCommand::ScrollToX(x) => {
+                if !word_wrap {
+                    let max_sx = (pane.max_line_width + 80.0 - pane.viewport_width).max(0.0);
+                    pane.scroll_x_px = x.clamp(0.0, max_sx);
+                }
+            }
+            EditorCommand::Click {
+                byte_offset,
+                extend_selection,
+                kind,
+            } => {
+                let pos = byte_offset.clamp(tab.doc.content_start_byte(), tab.doc.total_bytes());
+                pane.preferred_col = None;
+                match kind {
+                    ClickKind::Single => {
+                        if extend_selection {
+                            pane.anchor_byte.get_or_insert(pane.cursor_byte);
+                        } else {
+                            pane.anchor_byte = Some(pos);
+                        }
+                        pane.cursor_byte = pos;
                     }
-                    Err(e) => {
-                        self.status_toast = e;
+                    ClickKind::Double => {
+                        let (w0, w1) = tab.doc.word_boundaries_at(pos);
+                        pane.anchor_byte = Some(w0);
+                        pane.cursor_byte = w1;
+                    }
+                    ClickKind::Triple => {
+                        let (ls, _, lf) = tab.doc.line_bounds_at(pos);
+                        pane.anchor_byte = Some(ls);
+                        pane.cursor_byte = lf;
                     }
                 }
             }
-            TabViewMode::LargeVirtual { .. } => {
-                self.status_toast = "文本工具仅适用于常规编辑模式文件".into();
+            EditorCommand::Drag { byte_offset } => {
+                let pos = byte_offset.clamp(tab.doc.content_start_byte(), tab.doc.total_bytes());
+                pane.anchor_byte.get_or_insert(pane.cursor_byte);
+                pane.cursor_byte = pos;
+                pane.preferred_col = None;
+            }
+            EditorCommand::GutterSelectLine {
+                line_start,
+                line_end_full,
+            } => {
+                pane.anchor_byte = Some(line_start);
+                pane.cursor_byte = line_end_full;
+                pane.preferred_col = None;
+            }
+            EditorCommand::SelectAll => {
+                pane.anchor_byte = Some(tab.doc.content_start_byte());
+                pane.cursor_byte = tab.doc.total_bytes();
+                pane.preferred_col = None;
+            }
+            EditorCommand::Copied { truncated } => {
+                toast = Some(if truncated {
+                    "选区过大，已复制前 32 MiB 到剪贴板".into()
+                } else {
+                    "已复制到剪贴板".into()
+                });
+            }
+            EditorCommand::Move { kind, select } => {
+                let content_start = tab.doc.content_start_byte();
+                let total = tab.doc.total_bytes();
+                let old_cur = pane.cursor_byte;
+
+                // Collapse selection when moving Left/Right without Shift
+                if !select
+                    && let Some((lo, hi)) = pane.selection_range()
+                    && matches!(kind, MoveKind::Left | MoveKind::Right)
+                {
+                    pane.cursor_byte = if kind == MoveKind::Left { lo } else { hi };
+                    pane.anchor_byte = None;
+                    pane.preferred_col = None;
+                    pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    return;
+                }
+
+                let new_cur = match kind {
+                    MoveKind::Left => {
+                        pane.preferred_col = None;
+                        tab.doc.prev_char_boundary(old_cur)
+                    }
+                    MoveKind::Right => {
+                        pane.preferred_col = None;
+                        tab.doc.next_char_boundary(old_cur)
+                    }
+                    MoveKind::WordLeft => {
+                        pane.preferred_col = None;
+                        tab.doc.move_word_left(old_cur)
+                    }
+                    MoveKind::WordRight => {
+                        pane.preferred_col = None;
+                        tab.doc.move_word_right(old_cur)
+                    }
+                    MoveKind::Home => {
+                        pane.preferred_col = None;
+                        let (ls, _, _) = tab.doc.line_bounds_at(old_cur);
+                        // Smart Home: toggle between first non-whitespace char and col 0
+                        if let Ok(line) = tab.doc.read_line_at_byte(old_cur, 4096) {
+                            let first_non_ws_char = line
+                                .text
+                                .chars()
+                                .position(|c| !c.is_whitespace())
+                                .unwrap_or(0);
+                            let indent_byte = line.byte_offset_for_char(first_non_ws_char);
+                            if old_cur > indent_byte {
+                                indent_byte
+                            } else if old_cur == indent_byte {
+                                ls
+                            } else {
+                                indent_byte
+                            }
+                        } else {
+                            ls
+                        }
+                    }
+                    MoveKind::End => {
+                        pane.preferred_col = None;
+                        let (_, end_content, _) = tab.doc.line_bounds_at(old_cur);
+                        end_content
+                    }
+                    MoveKind::DocStart => {
+                        pane.preferred_col = None;
+                        content_start
+                    }
+                    MoveKind::DocEnd => {
+                        pane.preferred_col = None;
+                        total
+                    }
+                    MoveKind::Up | MoveKind::Down | MoveKind::PageUp | MoveKind::PageDown => {
+                        let (cur_line, cur_col, _) = pane.cursor_line_col(&tab.doc);
+                        let target_col = *pane.preferred_col.get_or_insert(cur_col);
+                        let max_line = tab.doc.estimated_total_lines().saturating_sub(1);
+                        let page = pane.viewport_rows.max(1) as u64;
+                        let target_line = match kind {
+                            MoveKind::Up => cur_line.saturating_sub(1),
+                            MoveKind::Down => (cur_line + 1).min(max_line),
+                            MoveKind::PageUp => {
+                                pane.scroll_y_lines =
+                                    (pane.scroll_y_lines - page as f64).max(0.0);
+                                cur_line.saturating_sub(page)
+                            }
+                            MoveKind::PageDown => {
+                                pane.scroll_y_lines =
+                                    (pane.scroll_y_lines + page as f64).min(max_line as f64);
+                                (cur_line + page).min(max_line)
+                            }
+                            _ => cur_line,
+                        };
+                        if let Ok(lines) = tab.doc.read_viewport_from_line(target_line, 1, 8192)
+                            && let Some(line) = lines.first()
+                        {
+                            line.byte_offset_for_char(target_col)
+                        } else {
+                            old_cur
+                        }
+                    }
+                };
+
+                if select {
+                    pane.anchor_byte.get_or_insert(old_cur);
+                } else {
+                    pane.anchor_byte = None;
+                }
+                pane.cursor_byte = new_cur.clamp(content_start, total);
+                pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+            }
+            EditorCommand::InsertText(text) => {
+                let (lo, hi) = pane
+                    .selection_range()
+                    .unwrap_or((pane.cursor_byte, pane.cursor_byte));
+                match tab
+                    .doc
+                    .apply_text_edit(lo, hi, &text, pane.cursor_byte, coalesce_for_typing)
+                {
+                    Ok((new_cur, _)) => {
+                        pane.cursor_byte = new_cur;
+                        pane.anchor_byte = None;
+                        pane.preferred_col = None;
+                        tab.dirty = tab.doc.is_dirty();
+                        pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                        did_edit = true;
+                    }
+                    Err(e) => toast = Some(format!("编码限制: {e}")),
+                }
+            }
+            EditorCommand::Paste(text) => {
+                let (lo, hi) = pane
+                    .selection_range()
+                    .unwrap_or((pane.cursor_byte, pane.cursor_byte));
+                match tab.doc.apply_text_edit(lo, hi, &text, pane.cursor_byte, None) {
+                    Ok((new_cur, _)) => {
+                        pane.cursor_byte = new_cur;
+                        pane.anchor_byte = None;
+                        pane.preferred_col = None;
+                        tab.dirty = tab.doc.is_dirty();
+                        pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                        did_edit = true;
+                    }
+                    Err(e) => toast = Some(format!("粘贴编码限制: {e}")),
+                }
+            }
+            EditorCommand::Cut => {
+                if let Some((lo, hi)) = pane.selection_range() {
+                    match tab.doc.apply_text_edit(lo, hi, "", pane.cursor_byte, None) {
+                        Ok((new_cur, _)) => {
+                            pane.cursor_byte = new_cur;
+                            pane.anchor_byte = None;
+                            pane.preferred_col = None;
+                            tab.dirty = tab.doc.is_dirty();
+                            pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                            did_edit = true;
+                        }
+                        Err(e) => toast = Some(format!("剪切失败: {e}")),
+                    }
+                }
+            }
+            EditorCommand::InsertNewline => {
+                let (lo, hi) = pane
+                    .selection_range()
+                    .unwrap_or((pane.cursor_byte, pane.cursor_byte));
+                // Smart Auto-Indent: copy leading whitespace up to `lo`
+                let leading_ws = if let Ok(line) = tab.doc.read_line_at_byte(lo, 4096) {
+                    let col = line.char_index_for_byte(lo);
+                    line.text
+                        .chars()
+                        .take(col)
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect::<String>()
+                } else {
+                    String::new()
+                };
+                let insert_str = format!("\n{leading_ws}");
+                match tab
+                    .doc
+                    .apply_text_edit(lo, hi, &insert_str, pane.cursor_byte, None)
+                {
+                    Ok((new_cur, _)) => {
+                        pane.cursor_byte = new_cur;
+                        pane.anchor_byte = None;
+                        pane.preferred_col = None;
+                        tab.dirty = tab.doc.is_dirty();
+                        pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                        did_edit = true;
+                    }
+                    Err(e) => toast = Some(format!("换行失败: {e}")),
+                }
+            }
+            EditorCommand::Tab { shift } => {
+                let sel = pane.selection_range();
+                if let Some((lo, hi)) = sel {
+                    // Check if selection spans multiple lines or Shift+Tab
+                    let (_, end_c, _) = tab.doc.line_bounds_at(lo);
+                    if shift || hi > end_c {
+                        match tab
+                            .doc
+                            .indent_range(lo, hi, pane.cursor_byte, &indent_unit, shift)
+                        {
+                            Ok((new_cur, new_anchor, _)) => {
+                                pane.cursor_byte = new_cur;
+                                pane.anchor_byte = new_anchor;
+                                pane.preferred_col = None;
+                                tab.dirty = tab.doc.is_dirty();
+                                pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                                did_edit = true;
+                            }
+                            Err(e) => toast = Some(format!("缩进失败: {e}")),
+                        }
+                    } else {
+                        // Single-line selection + Tab -> replace selection with indent unit
+                        if let Ok((new_cur, _)) = tab.doc.apply_text_edit(
+                            lo,
+                            hi,
+                            &indent_unit,
+                            pane.cursor_byte,
+                            None,
+                        ) {
+                            pane.cursor_byte = new_cur;
+                            pane.anchor_byte = None;
+                            pane.preferred_col = None;
+                            tab.dirty = tab.doc.is_dirty();
+                            pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                            did_edit = true;
+                        }
+                    }
+                } else if shift {
+                    match tab.doc.indent_range(
+                        pane.cursor_byte,
+                        pane.cursor_byte,
+                        pane.cursor_byte,
+                        &indent_unit,
+                        true,
+                    ) {
+                        Ok((new_cur, _, _)) => {
+                            pane.cursor_byte = new_cur;
+                            pane.preferred_col = None;
+                            tab.dirty = tab.doc.is_dirty();
+                            pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                            did_edit = true;
+                        }
+                        Err(e) => toast = Some(format!("反缩进失败: {e}")),
+                    }
+                } else if let Ok((new_cur, _)) = tab.doc.apply_text_edit(
+                    pane.cursor_byte,
+                    pane.cursor_byte,
+                    &indent_unit,
+                    pane.cursor_byte,
+                    None,
+                ) {
+                    pane.cursor_byte = new_cur;
+                    pane.preferred_col = None;
+                    tab.dirty = tab.doc.is_dirty();
+                    pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    did_edit = true;
+                }
+            }
+            EditorCommand::Backspace {
+                word,
+                to_line_start,
+            } => {
+                let (lo, hi) = if let Some((s, e)) = pane.selection_range() {
+                    (s, e)
+                } else if to_line_start {
+                    let (ls, _, _) = tab.doc.line_bounds_at(pane.cursor_byte);
+                    let start = if ls == pane.cursor_byte {
+                        tab.doc.prev_char_boundary(pane.cursor_byte)
+                    } else {
+                        ls
+                    };
+                    (start, pane.cursor_byte)
+                } else if word {
+                    (tab.doc.move_word_left(pane.cursor_byte), pane.cursor_byte)
+                } else {
+                    (
+                        tab.doc.prev_char_boundary(pane.cursor_byte),
+                        pane.cursor_byte,
+                    )
+                };
+                if hi > lo
+                    && let Ok((new_cur, _)) =
+                        tab.doc
+                            .apply_text_edit(lo, hi, "", pane.cursor_byte, coalesce_for_typing)
+                {
+                    pane.cursor_byte = new_cur;
+                    pane.anchor_byte = None;
+                    pane.preferred_col = None;
+                    tab.dirty = tab.doc.is_dirty();
+                    pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    did_edit = true;
+                }
+            }
+            EditorCommand::Delete { word } => {
+                let (lo, hi) = if let Some((s, e)) = pane.selection_range() {
+                    (s, e)
+                } else if word {
+                    (pane.cursor_byte, tab.doc.move_word_right(pane.cursor_byte))
+                } else {
+                    (
+                        pane.cursor_byte,
+                        tab.doc.next_char_boundary(pane.cursor_byte),
+                    )
+                };
+                if hi > lo
+                    && let Ok((new_cur, _)) =
+                        tab.doc.apply_text_edit(lo, hi, "", pane.cursor_byte, None)
+                {
+                    pane.cursor_byte = new_cur;
+                    pane.anchor_byte = None;
+                    pane.preferred_col = None;
+                    tab.dirty = tab.doc.is_dirty();
+                    pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    did_edit = true;
+                }
+            }
+            EditorCommand::Undo => {
+                if let Ok(Some((restored_cur, _))) = tab.doc.undo_with_cursor() {
+                    pane.cursor_byte = restored_cur;
+                    pane.anchor_byte = None;
+                    pane.preferred_col = None;
+                    tab.dirty = tab.doc.is_dirty();
+                    pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    toast = Some(format!(
+                        "已撤销（剩余 {} 步）",
+                        tab.doc.buffer().undo_depth()
+                    ));
+                    did_edit = true;
+                }
+            }
+            EditorCommand::Redo => {
+                if let Ok(Some((restored_cur, _))) = tab.doc.redo_with_cursor() {
+                    pane.cursor_byte = restored_cur;
+                    pane.anchor_byte = None;
+                    pane.preferred_col = None;
+                    tab.dirty = tab.doc.is_dirty();
+                    pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    toast = Some(format!(
+                        "已重做（剩余 {} 步）",
+                        tab.doc.buffer().redo_depth()
+                    ));
+                    did_edit = true;
+                }
+            }
+            EditorCommand::DuplicateLine => {
+                if let Some((lo, hi)) = pane.selection_range() {
+                    if let Ok((sel_text, false)) = tab.doc.read_selection_capped(lo, hi, 4 * 1024 * 1024)
+                        && let Ok((new_cur, _)) =
+                            tab.doc.apply_text_edit(hi, hi, &sel_text, pane.cursor_byte, None)
+                    {
+                        pane.anchor_byte = Some(hi);
+                        pane.cursor_byte = new_cur;
+                        tab.dirty = tab.doc.is_dirty();
+                        pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                        did_edit = true;
+                    }
+                } else if let Ok(line) = tab.doc.read_line_at_byte(pane.cursor_byte, 65536) {
+                    let insert = format!("\n{}", line.text);
+                    if let Ok((new_cur, _)) = tab.doc.apply_text_edit(
+                        line.byte_end_content,
+                        line.byte_end_content,
+                        &insert,
+                        pane.cursor_byte,
+                        None,
+                    ) {
+                        pane.cursor_byte = new_cur;
+                        pane.anchor_byte = None;
+                        tab.dirty = tab.doc.is_dirty();
+                        pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                        did_edit = true;
+                    }
+                }
+            }
+            EditorCommand::DeleteLine => {
+                let (ls, _, lf) = tab.doc.line_bounds_at(pane.cursor_byte);
+                let (del_lo, del_hi) = if lf > ls {
+                    (ls, lf)
+                } else if ls > tab.doc.content_start_byte() {
+                    (tab.doc.prev_char_boundary(ls), lf)
+                } else {
+                    (ls, lf)
+                };
+                if del_hi > del_lo
+                    && let Ok((new_cur, _)) =
+                        tab.doc.apply_text_edit(del_lo, del_hi, "", pane.cursor_byte, None)
+                {
+                    pane.cursor_byte = new_cur;
+                    pane.anchor_byte = None;
+                    pane.preferred_col = None;
+                    tab.dirty = tab.doc.is_dirty();
+                    pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    did_edit = true;
+                }
+            }
+        }
+
+        // Keep sibling pane clamped if both panes show the same document
+        if did_edit && self.split_tab == Some(self.active_tab) {
+            match target {
+                PaneTarget::Primary => self.split_pane.clamp_to_doc(&self.tabs[tab_idx].doc),
+                PaneTarget::Split => {
+                    let tab = &mut self.tabs[tab_idx];
+                    tab.pane.clamp_to_doc(&tab.doc);
+                }
+            }
+        }
+
+        if let Some(msg) = toast {
+            self.status_toast = msg;
+        }
+        if did_edit {
+            if self.show_markdown_preview || self.sidebar_mode == SidebarMode::Outline {
+                self.refresh_markdown_views();
+            }
+            if self.show_find_bar && !self.find_query.is_empty() && !self.tabs[tab_idx].is_large_file() {
+                self.run_find_in_active(false);
             }
         }
     }
@@ -1099,7 +1563,7 @@ impl AppState {
             return;
         };
 
-        if tab.is_large_mode() {
+        if tab.is_large_file() {
             let Ok(disk_src) = PagedFileSource::open(path) else {
                 self.status_toast = "无法读取磁盘文件进行分块对比".into();
                 return;
@@ -1110,7 +1574,7 @@ impl AppState {
             match diff_large_files_chunked(orig, &disk_src) {
                 Ok(report) => {
                     self.diff_view = Some(DiffViewState {
-                        title: format!("大文件分块哈希对比：{} (内存基准 vs 磁盘最新)", tab.title),
+                        title: format!("大文件分块哈希对比：{} (打开时基准 vs 磁盘最新)", tab.title),
                         left_label: "打开时基准".into(),
                         right_label: "磁盘最新".into(),
                         payload: DiffPayload::LargeChunk(report),
@@ -1129,14 +1593,16 @@ impl AppState {
             return;
         };
         let disk_text = disk_doc
-            .read_all_for_display(LARGE_FILE_THRESHOLD as usize)
+            .read_all_for_display(FULL_TEXT_TOOL_LIMIT)
             .ok()
             .flatten()
             .unwrap_or_default();
-        let mem_text = match &tab.mode {
-            TabViewMode::Normal { content, .. } => content.text(),
-            TabViewMode::LargeVirtual { .. } => String::new(),
-        };
+        let mem_text = tab
+            .doc
+            .read_all_for_display(FULL_TEXT_TOOL_LIMIT)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let report = diff_lines(&disk_text, &mem_text, true, 3);
         self.diff_view = Some(DiffViewState {
             title: format!("差异对比：{}（磁盘版 vs 当前编辑）", tab.title),
@@ -1160,7 +1626,7 @@ impl AppState {
             return;
         };
 
-        if left_tab.is_large_mode() || right_tab.is_large_mode() {
+        if left_tab.is_large_file() || right_tab.is_large_file() {
             if let (Some(lp), Some(rp)) = (left_tab.doc.path(), right_tab.doc.path())
                 && let (Ok(ls), Ok(rs)) = (PagedFileSource::open(lp), PagedFileSource::open(rp))
                 && let Ok(report) = diff_large_files_chunked(&ls, &rs)
@@ -1180,14 +1646,18 @@ impl AppState {
             return;
         }
 
-        let left_text = match &left_tab.mode {
-            TabViewMode::Normal { content, .. } => content.text(),
-            TabViewMode::LargeVirtual { .. } => String::new(),
-        };
-        let right_text = match &right_tab.mode {
-            TabViewMode::Normal { content, .. } => content.text(),
-            TabViewMode::LargeVirtual { .. } => String::new(),
-        };
+        let left_text = left_tab
+            .doc
+            .read_all_for_display(FULL_TEXT_TOOL_LIMIT)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let right_text = right_tab
+            .doc
+            .read_all_for_display(FULL_TEXT_TOOL_LIMIT)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let report = diff_lines(&left_text, &right_text, true, 3);
         self.diff_view = Some(DiffViewState {
             title: format!("标签对比：{} vs {}", left_tab.title, right_tab.title),
@@ -1215,15 +1685,7 @@ impl AppState {
 
             if !tab.dirty && auto_reload {
                 if tab.doc.reload_from_disk().is_ok() {
-                    if tab.is_large_mode() {
-                        tab.refresh_large_viewport();
-                    } else if let Ok(Some(text)) =
-                        tab.doc.read_all_for_display(LARGE_FILE_THRESHOLD as usize)
-                    {
-                        tab.mode = TabViewMode::Normal {
-                            content: text_editor::Content::with_text(&text),
-                        };
-                    }
+                    tab.pane.clamp_to_doc(&tab.doc);
                     tab.external_change_pending = false;
                     reloaded_count += 1;
                 }
@@ -1245,14 +1707,18 @@ impl AppState {
             Message::NewTab => {
                 self.create_untitled_tab();
                 self.persist_session();
+                return operation::focus(primary_editor_id());
             }
             Message::SelectTab(idx) => {
                 if idx < self.tabs.len() {
                     self.active_tab = idx;
+                    self.active_pane = PaneTarget::Primary;
                     self.find_matches.clear();
+                    self.find_current_idx = None;
                     self.refresh_checkpoints();
                     self.refresh_markdown_views();
                     self.persist_session();
+                    return operation::focus(primary_editor_id());
                 }
             }
             Message::RequestCloseActiveTab => {
@@ -1294,6 +1760,7 @@ impl AppState {
             }
             Message::OpenPath(path) => {
                 self.open_path(path);
+                return operation::focus(primary_editor_id());
             }
             Message::FileHovered(path) => {
                 self.hovered_file = Some(path);
@@ -1302,142 +1769,23 @@ impl AppState {
                 self.hovered_file = None;
             }
             Message::SaveActive => {
-                let idx = self.active_tab;
+                let idx = self.focused_tab_index();
                 self.save_tab(idx, false);
             }
             Message::SaveAsActive => {
-                let idx = self.active_tab;
+                let idx = self.focused_tab_index();
                 self.save_tab(idx, true);
             }
-            Message::EditorAction(action) => {
-                let is_edit = matches!(action, text_editor::Action::Edit(_));
-                let move_dir = match &action {
-                    text_editor::Action::Move(
-                        text_editor::Motion::Down | text_editor::Motion::PageDown,
-                    ) => Some(1),
-                    text_editor::Action::Move(
-                        text_editor::Motion::Up | text_editor::Motion::PageUp,
-                    ) => Some(-1),
-                    _ => None,
-                };
-
-                let mut need_draft_persist = false;
-                let mut auto_slide: Option<bool> = None;
-
-                if let Some(tab) = self.active_tab_mut() {
-                    match &mut tab.mode {
-                        TabViewMode::Normal { content } => {
-                            content.perform(action);
-                            if is_edit {
-                                tab.dirty = true;
-                                need_draft_persist = true;
-                            }
-                        }
-                        TabViewMode::LargeVirtual {
-                            content,
-                            window_dirty,
-                            ..
-                        } => {
-                            let line_count = content.line_count().max(1);
-                            let cur_line_before = content.cursor().position.line;
-                            if move_dir == Some(1) && cur_line_before + 2 >= line_count {
-                                auto_slide = Some(true);
-                            } else if move_dir == Some(-1) && cur_line_before == 0 {
-                                auto_slide = Some(false);
-                            } else {
-                                content.perform(action);
-                            }
-                            if is_edit {
-                                *window_dirty = true;
-                                tab.dirty = true;
-                            }
-                        }
-                    }
-
-                    if let Some(forward) = auto_slide
-                        && tab.slide_large_window(forward)
-                    {
-                        let target_y = if forward { 0.35 } else { 0.65 };
-                        return operation::snap_to(
-                            editor_scroll_id(),
-                            scrollable::RelativeOffset {
-                                x: None,
-                                y: Some(target_y),
-                            },
-                        );
-                    }
-                }
-                if need_draft_persist {
-                    let idx = self.active_tab;
-                    self.persist_tab_draft(idx);
-                    if self.show_markdown_preview || self.sidebar_mode == SidebarMode::Outline {
-                        self.refresh_markdown_views();
-                    }
-                }
+            Message::EditorCmd(target, cmd) => {
+                self.handle_editor_command(target, cmd);
             }
-            Message::LargeViewportScrolled(rel_y) => {
-                if let Some(tab) = self.active_tab_mut()
-                    && let TabViewMode::LargeVirtual { last_slide_at, .. } = &tab.mode
-                {
-                    let cooled_down = last_slide_at
-                        .map(|t| t.elapsed().as_millis() >= 140)
-                        .unwrap_or(true);
-                    if cooled_down {
-                        if rel_y >= 0.99 && tab.slide_large_window(true) {
-                            return operation::snap_to(
-                                editor_scroll_id(),
-                                scrollable::RelativeOffset {
-                                    x: None,
-                                    y: Some(0.35),
-                                },
-                            );
-                        } else if rel_y <= 0.01 && tab.slide_large_window(false) {
-                            return operation::snap_to(
-                                editor_scroll_id(),
-                                scrollable::RelativeOffset {
-                                    x: None,
-                                    y: Some(0.65),
-                                },
-                            );
-                        }
-                    }
-                }
+            Message::UndoActive => {
+                let target = self.active_pane;
+                self.handle_editor_command(target, EditorCommand::Undo);
             }
-            Message::LargeScrollChanged(ratio) => {
-                if let Some(tab) = self.active_tab_mut() {
-                    let _ = tab.commit_large_window_if_dirty();
-                    if let TabViewMode::LargeVirtual { scroll_ratio, .. } = &mut tab.mode {
-                        *scroll_ratio = ratio.clamp(0.0, 1.0);
-                    }
-                    tab.refresh_large_viewport();
-                    return operation::snap_to(
-                        editor_scroll_id(),
-                        scrollable::RelativeOffset {
-                            x: None,
-                            y: Some(if ratio >= 0.995 { 1.0 } else { 0.0 }),
-                        },
-                    );
-                }
-            }
-            Message::LargePageStep(delta_bytes) => {
-                if let Some(tab) = self.active_tab_mut()
-                    && tab.is_large_mode()
-                {
-                    let _ = tab.commit_large_window_if_dirty();
-                    let total = tab.doc.total_bytes().max(1);
-                    if let TabViewMode::LargeVirtual {
-                        window_start_byte,
-                        scroll_ratio,
-                        ..
-                    } = &mut tab.mode
-                    {
-                        let next = (*window_start_byte as i64 + delta_bytes)
-                            .clamp(0, total.saturating_sub(1) as i64)
-                            as u64;
-                        *scroll_ratio = (next as f64 / total as f64).clamp(0.0, 1.0);
-                    }
-                    tab.refresh_large_viewport();
-                }
+            Message::RedoActive => {
+                let target = self.active_pane;
+                self.handle_editor_command(target, EditorCommand::Redo);
             }
             Message::OpenGotoLine => {
                 self.show_goto_line = true;
@@ -1458,29 +1806,21 @@ impl AppState {
                 }
             }
             Message::JumpToLine(line_no) => {
-                let mut toast = None;
-                let mut snap_y = None;
-                if let Some(tab) = self.active_tab_mut() {
+                let tab_idx = self.focused_tab_index();
+                if let Some(tab) = self.tabs.get_mut(tab_idx) {
                     match tab.jump_to_line(line_no) {
-                        Ok(y) => {
-                            toast = Some(format!("已定位到第 {line_no} 行"));
-                            snap_y = Some(y);
+                        Ok(()) => {
+                            if self.active_pane == PaneTarget::Split {
+                                self.split_pane.cursor_byte = tab.pane.cursor_byte;
+                                self.split_pane.anchor_byte = None;
+                                self.split_pane.center_on_line(&tab.doc, line_no.saturating_sub(1));
+                            }
+                            self.status_toast = format!("已定位到第 {line_no} 行");
                         }
-                        Err(e) => toast = Some(format!("跳转失败: {e}")),
+                        Err(e) => self.status_toast = format!("跳转失败: {e}"),
                     }
                 }
-                if let Some(t) = toast {
-                    self.status_toast = t;
-                }
-                if let Some(y) = snap_y {
-                    return operation::snap_to(
-                        editor_scroll_id(),
-                        scrollable::RelativeOffset {
-                            x: None,
-                            y: Some(y),
-                        },
-                    );
-                }
+                return operation::focus(primary_editor_id());
             }
             Message::OpenFindBar(with_replace) => {
                 self.show_find_bar = true;
@@ -1489,9 +1829,22 @@ impl AppState {
             Message::CloseFindBar => {
                 self.show_find_bar = false;
                 self.find_matches.clear();
+                self.find_current_idx = None;
+                return operation::focus(primary_editor_id());
             }
             Message::FindQueryChanged(q) => {
                 self.find_query = q;
+                // Instant live search preview on normal-sized files (<= 4 MiB)
+                let can_live = self
+                    .tabs
+                    .get(self.focused_tab_index())
+                    .is_some_and(|t| t.doc.total_bytes() <= 4 * 1024 * 1024);
+                if can_live {
+                    self.run_find_in_active(false);
+                } else if self.find_query.is_empty() {
+                    self.find_matches.clear();
+                    self.find_current_idx = None;
+                }
             }
             Message::ReplaceTextChanged(r) => {
                 self.replace_text = r;
@@ -1499,27 +1852,27 @@ impl AppState {
             Message::ToggleFindCase => {
                 self.find_case_sensitive = !self.find_case_sensitive;
                 if !self.find_query.is_empty() {
-                    self.run_find_in_active();
+                    self.run_find_in_active(false);
                 }
             }
             Message::ToggleFindRegex => {
                 self.find_use_regex = !self.find_use_regex;
                 if !self.find_query.is_empty() {
-                    self.run_find_in_active();
+                    self.run_find_in_active(false);
                 }
             }
             Message::ToggleFindWholeWord => {
                 self.find_whole_word = !self.find_whole_word;
                 if !self.find_query.is_empty() {
-                    self.run_find_in_active();
+                    self.run_find_in_active(false);
                 }
             }
             Message::RunFindInActive => {
-                self.run_find_in_active();
+                self.run_find_in_active(true);
             }
             Message::FindNextMatch => {
                 if self.find_matches.is_empty() {
-                    self.run_find_in_active();
+                    self.run_find_in_active(true);
                 } else {
                     let next = self
                         .find_current_idx
@@ -1530,7 +1883,7 @@ impl AppState {
             }
             Message::FindPrevMatch => {
                 if self.find_matches.is_empty() {
-                    self.run_find_in_active();
+                    self.run_find_in_active(true);
                 } else {
                     let len = self.find_matches.len();
                     let prev = self
@@ -1540,60 +1893,30 @@ impl AppState {
                     return self.update(Message::JumpToSearchMatch(prev));
                 }
             }
-            Message::DuplicateCurrentLine => {
-                if let Some(tab) = self.active_tab_mut()
-                    && let TabViewMode::Normal { content, .. } = &mut tab.mode
-                {
-                    let line_idx = content.cursor().position.line;
-                    let raw = content.text();
-                    let mut lines: Vec<&str> = raw.split('\n').collect();
-                    if line_idx < lines.len() {
-                        let dup = lines[line_idx];
-                        lines.insert(line_idx + 1, dup);
-                        let new_text = lines.join("\n");
-                        *content = text_editor::Content::with_text(&new_text);
-                        tab.dirty = true;
-                        let _ = tab.jump_to_line((line_idx + 2) as u64);
-                        let idx = self.active_tab;
-                        self.persist_tab_draft(idx);
-                    }
-                }
-            }
-            Message::DeleteCurrentLine => {
-                if let Some(tab) = self.active_tab_mut()
-                    && let TabViewMode::Normal { content, .. } = &mut tab.mode
-                {
-                    let line_idx = content.cursor().position.line;
-                    let raw = content.text();
-                    let mut lines: Vec<&str> = raw.split('\n').collect();
-                    if line_idx < lines.len() {
-                        lines.remove(line_idx);
-                        let new_text = lines.join("\n");
-                        *content = text_editor::Content::with_text(&new_text);
-                        tab.dirty = true;
-                        let _ = tab.jump_to_line((line_idx + 1).min(lines.len().max(1)) as u64);
-                        let idx = self.active_tab;
-                        self.persist_tab_draft(idx);
-                    }
-                }
+            Message::ReplaceCurrentMatch => {
+                self.replace_current_match();
             }
             Message::RunReplaceAllInActive => {
                 self.run_replace_all_in_active();
             }
+            Message::DuplicateCurrentLine => {
+                let target = self.active_pane;
+                self.handle_editor_command(target, EditorCommand::DuplicateLine);
+            }
+            Message::DeleteCurrentLine => {
+                let target = self.active_pane;
+                self.handle_editor_command(target, EditorCommand::DeleteLine);
+            }
             Message::JumpToSearchMatch(idx) => {
                 if let Some(m) = self.find_matches.get(idx).cloned() {
                     self.find_current_idx = Some(idx);
-                    if let Some(tab) = self.active_tab_mut() {
-                        if tab.is_large_mode() {
-                            tab.jump_to_byte_offset(m.byte_offset);
-                            if let TabViewMode::LargeVirtual {
-                                approx_start_line, ..
-                            } = &mut tab.mode
-                            {
-                                *approx_start_line = m.line_number;
-                            }
-                        } else {
-                            let _ = tab.jump_to_line(m.line_number);
+                    let tab_idx = self.focused_tab_index();
+                    if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                        tab.jump_to_byte_range(m.byte_offset, m.byte_len);
+                        if self.active_pane == PaneTarget::Split {
+                            self.split_pane.anchor_byte = tab.pane.anchor_byte;
+                            self.split_pane.cursor_byte = tab.pane.cursor_byte;
+                            self.split_pane.scroll_y_lines = tab.pane.scroll_y_lines;
                         }
                     }
                     self.status_toast = format!("定位到第 {} 行: {}", m.line_number, m.preview);
@@ -1658,29 +1981,31 @@ impl AppState {
             }
             Message::OpenFolderHit(path, byte_off, line_no) => {
                 self.open_path(path);
+                let q_len = self.folder_search_query.len();
                 if let Some(tab) = self.active_tab_mut() {
-                    if tab.is_large_mode() {
-                        tab.jump_to_byte_offset(byte_off);
-                    } else {
-                        let _ = tab.jump_to_line(line_no as u64);
-                    }
+                    tab.jump_to_byte_range(byte_off, q_len);
+                    self.status_toast = format!("已跳转至第 {line_no} 行");
                 }
+                return operation::focus(primary_editor_id());
             }
             Message::ToggleSplitView => {
                 if self.split_tab.is_some() {
                     self.split_tab = None;
+                    self.active_pane = PaneTarget::Primary;
                 } else if !self.tabs.is_empty() {
                     let secondary = if self.tabs.len() > 1 {
                         (self.active_tab + 1) % self.tabs.len()
                     } else {
                         self.active_tab
                     };
+                    self.split_pane = self.tabs[secondary].pane.clone();
                     self.split_tab = Some(secondary);
                 }
             }
             Message::SelectSplitTab(idx) => {
                 if idx < self.tabs.len() {
                     self.split_tab = Some(idx);
+                    self.split_pane = self.tabs[idx].pane.clone();
                 }
             }
             Message::ApplyTextTool(tool) => {
@@ -1718,21 +2043,18 @@ impl AppState {
                     self.checkpoint_label_input.trim().to_string()
                 };
                 if let Some(tab) = self.active_tab() {
-                    let key = document_key(tab.doc.path(), &tab.id);
-                    match &tab.mode {
-                        TabViewMode::Normal { content, .. } => {
-                            let bytes = content.text().into_bytes();
-                            match create_checkpoint(&self.paths, &key, label, true, &bytes) {
-                                Ok(_) => {
-                                    self.checkpoint_label_input.clear();
-                                    self.refresh_checkpoints();
-                                    self.status_toast = "手动存档点已创建 ✓".into();
-                                }
-                                Err(e) => self.status_toast = format!("存档失败: {e}"),
+                    if tab.is_large_file() {
+                        self.status_toast = "超大文件（>8 MiB）不创建全量存档点，由增量 WAL 保护".into();
+                    } else if let Ok(Some(text)) = tab.doc.read_all_for_display(FULL_TEXT_TOOL_LIMIT)
+                    {
+                        let key = document_key(tab.doc.path(), &tab.id);
+                        match create_checkpoint(&self.paths, &key, label, true, text.as_bytes()) {
+                            Ok(_) => {
+                                self.checkpoint_label_input.clear();
+                                self.refresh_checkpoints();
+                                self.status_toast = "手动存档点已创建 ✓".into();
                             }
-                        }
-                        TabViewMode::LargeVirtual { .. } => {
-                            self.status_toast = "大文件只读浏览模式无需创建全量存档点".into();
+                            Err(e) => self.status_toast = format!("存档失败: {e}"),
                         }
                     }
                 }
@@ -1745,11 +2067,12 @@ impl AppState {
                 ) && let Ok(bytes) = load_checkpoint_bytes(&self.paths, &key, &entry)
                 {
                     let cp_text = String::from_utf8_lossy(&bytes).into_owned();
-                    let cur_text = match &tab.mode {
-                        TabViewMode::Normal { content, .. } | TabViewMode::LargeVirtual { content, .. } => {
-                            content.text()
-                        }
-                    };
+                    let cur_text = tab
+                        .doc
+                        .read_all_for_display(FULL_TEXT_TOOL_LIMIT)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
                     let report = diff_lines(&cp_text, &cur_text, true, 3);
                     self.diff_view = Some(DiffViewState {
                         title: format!("存档点对比：{} vs 当前编辑", entry.label),
@@ -1770,13 +2093,12 @@ impl AppState {
                 {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
                     if let Some(tab) = self.active_tab_mut()
-                        && let TabViewMode::Normal { content, .. } = &mut tab.mode
+                        && tab.doc.replace_all_from_editor_text(&text).is_ok()
                     {
-                        *content = text_editor::Content::with_text(&text);
                         tab.dirty = true;
-                        let active = self.active_tab;
-                        self.persist_tab_draft(active);
-                        self.status_toast = format!("已恢复到存档点「{}」✓", entry.label);
+                        tab.pane.clamp_to_doc(&tab.doc);
+                        self.status_toast =
+                            format!("已恢复到存档点「{}」✓（可撤销）", entry.label);
                     }
                 }
             }
@@ -1787,8 +2109,14 @@ impl AppState {
                     } else {
                         tab.tail_mode = !tab.tail_mode;
                         let on = tab.tail_mode;
-                        if on && tab.is_large_mode() {
-                            tab.jump_to_byte_offset(tab.doc.total_bytes());
+                        if on {
+                            let end = tab.doc.total_bytes();
+                            tab.pane.cursor_byte = end;
+                            tab.pane.anchor_byte = None;
+                            let max_line = tab.doc.estimated_total_lines().saturating_sub(1);
+                            tab.pane.scroll_y_lines =
+                                max_line.saturating_sub(tab.pane.viewport_rows.max(1) as u64 / 2)
+                                    as f64;
                         }
                         self.status_toast = if on {
                             "已开启日志实时追踪 (tail -f) ✓".into()
@@ -1806,15 +2134,13 @@ impl AppState {
                     if tab.doc.has_changed_on_disk().unwrap_or(false)
                         && tab.doc.reload_from_disk().is_ok()
                     {
-                        if tab.is_large_mode() {
-                            tab.jump_to_byte_offset(tab.doc.total_bytes());
-                        } else if let Ok(Some(text)) =
-                            tab.doc.read_all_for_display(LARGE_FILE_THRESHOLD as usize)
-                        {
-                            tab.mode = TabViewMode::Normal {
-                                content: text_editor::Content::with_text(&text),
-                                };
-                        }
+                        let end = tab.doc.total_bytes();
+                        tab.pane.cursor_byte = end;
+                        tab.pane.anchor_byte = None;
+                        let max_line = tab.doc.estimated_total_lines().saturating_sub(1);
+                        tab.pane.scroll_y_lines =
+                            max_line.saturating_sub(tab.pane.viewport_rows.max(1) as u64 / 2)
+                                as f64;
                         self.status_toast = format!("Tail 追踪已更新 ({})", tab.title);
                     }
                 }
@@ -1823,6 +2149,7 @@ impl AppState {
                 self.show_markdown_preview = !self.show_markdown_preview;
                 if self.show_markdown_preview {
                     self.split_tab = None;
+                    self.active_pane = PaneTarget::Primary;
                     self.refresh_markdown_views();
                 }
             }
@@ -1845,6 +2172,39 @@ impl AppState {
                 let _ = self.config.save(&self.paths);
                 self.status_toast = format!("字号: {:.0} px", self.config.font_size);
             }
+            Message::ToggleEditorFont => {
+                self.config.editor_font = match self.config.editor_font {
+                    EditorFontPreference::AutoMonospace => EditorFontPreference::SystemSans,
+                    EditorFontPreference::SystemSans => EditorFontPreference::AutoMonospace,
+                };
+                let _ = self.config.save(&self.paths);
+                self.status_toast = match self.config.editor_font {
+                    EditorFontPreference::AutoMonospace => "编辑器字体：等宽代码字体 ✓".into(),
+                    EditorFontPreference::SystemSans => "编辑器字体：系统默认字体 ✓".into(),
+                };
+            }
+            Message::CycleTabStyle => {
+                match (self.config.use_spaces_for_tab, self.config.tab_width) {
+                    (true, 4) => {
+                        self.config.use_spaces_for_tab = true;
+                        self.config.tab_width = 2;
+                    }
+                    (true, _) => {
+                        self.config.use_spaces_for_tab = false;
+                        self.config.tab_width = 4;
+                    }
+                    (false, _) => {
+                        self.config.use_spaces_for_tab = true;
+                        self.config.tab_width = 4;
+                    }
+                }
+                let _ = self.config.save(&self.paths);
+                self.status_toast = if self.config.use_spaces_for_tab {
+                    format!("Tab 缩进：{} 空格 ✓", self.config.tab_width)
+                } else {
+                    "Tab 缩进：硬制表符 (\\t) ✓".into()
+                };
+            }
             Message::PickCustomDataDir => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     match DataPaths::save_custom_data_dir(Some(&dir)) {
@@ -1855,10 +2215,8 @@ impl AppState {
                             };
                             let _ = self.paths.ensure_dirs();
                             self.persist_session();
-                            self.status_toast = format!(
-                                "数据目录已切换至 {} ✓",
-                                dir.display()
-                            );
+                            self.status_toast =
+                                format!("数据目录已切换至 {} ✓", dir.display());
                         }
                         Err(e) => self.status_toast = format!("设置数据目录失败: {e}"),
                     }
@@ -1878,6 +2236,7 @@ impl AppState {
             }
             Message::ReloadExternalActive => {
                 let mut removed_draft = None;
+                let mut removed_wal = None;
                 let mut reloaded = false;
                 if let Some(tab) = self.active_tab_mut()
                     && tab.doc.reload_from_disk().is_ok()
@@ -1885,19 +2244,15 @@ impl AppState {
                     tab.dirty = false;
                     tab.external_change_pending = false;
                     removed_draft = tab.draft_file.take();
-                    if tab.is_large_mode() {
-                        tab.refresh_large_viewport();
-                    } else if let Ok(Some(text)) =
-                        tab.doc.read_all_for_display(LARGE_FILE_THRESHOLD as usize)
-                    {
-                        tab.mode = TabViewMode::Normal {
-                            content: text_editor::Content::with_text(&text),
-                        };
-                    }
+                    removed_wal = tab.wal_file.take();
+                    tab.pane.clamp_to_doc(&tab.doc);
                     reloaded = true;
                 }
                 if let Some(df) = removed_draft {
                     remove_draft_file(&self.paths, &df);
+                }
+                if let Some(wf) = removed_wal {
+                    remove_draft_file(&self.paths, &wf);
                 }
                 if reloaded {
                     self.status_toast = "已从磁盘重新加载 ✓".into();
@@ -1918,9 +2273,15 @@ impl AppState {
                         TextEncoding::Utf16Le => TextEncoding::Utf16Be,
                         _ => TextEncoding::Utf8,
                     };
-                    tab.doc.set_encoding(next);
-                    tab.dirty = true;
-                    self.status_toast = format!("目标编码已切换为 {}", next.name());
+                    let eol = tab.doc.line_ending();
+                    match tab.doc.reencode_buffer(next, eol, FULL_TEXT_TOOL_LIMIT) {
+                        Ok(_) => {
+                            tab.dirty = true;
+                            tab.pane.clamp_to_doc(&tab.doc);
+                            self.status_toast = format!("文档编码已切换为 {}", next.name());
+                        }
+                        Err(e) => self.status_toast = format!("编码转换受阻: {e}"),
+                    }
                 }
             }
             Message::CycleLineEnding => {
@@ -1930,13 +2291,25 @@ impl AppState {
                         LineEnding::CrLf => LineEnding::Cr,
                         _ => LineEnding::Lf,
                     };
-                    tab.doc.set_line_ending(next);
-                    tab.dirty = true;
-                    self.status_toast = format!("目标换行符已切换为 {}", next.name());
+                    let enc = tab.doc.encoding();
+                    match tab.doc.reencode_buffer(enc, next, FULL_TEXT_TOOL_LIMIT) {
+                        Ok(_) => {
+                            tab.dirty = true;
+                            tab.pane.clamp_to_doc(&tab.doc);
+                            self.status_toast = format!("换行符已切换为 {}", next.name());
+                        }
+                        Err(e) => self.status_toast = format!("换行符转换失败: {e}"),
+                    }
                 }
             }
             Message::ToggleWordWrap => {
                 self.config.word_wrap = !self.config.word_wrap;
+                if self.config.word_wrap {
+                    for t in &mut self.tabs {
+                        t.pane.scroll_x_px = 0.0;
+                    }
+                    self.split_pane.scroll_x_px = 0.0;
+                }
                 let _ = self.config.save(&self.paths);
             }
             Message::ToggleTheme => {
@@ -2004,6 +2377,8 @@ impl AppState {
                     CommandId::OpenFolder => Message::OpenFolderDialog,
                     CommandId::Save => Message::SaveActive,
                     CommandId::SaveAs => Message::SaveAsActive,
+                    CommandId::Undo => Message::UndoActive,
+                    CommandId::Redo => Message::RedoActive,
                     CommandId::Find => Message::OpenFindBar(false),
                     CommandId::Replace => Message::OpenFindBar(true),
                     CommandId::GotoLine => Message::OpenGotoLine,
@@ -2020,6 +2395,8 @@ impl AppState {
                     CommandId::OpenSettings => Message::ToggleSettings,
                     CommandId::ZoomIn => Message::AdjustFontSize(1.0),
                     CommandId::ZoomOut => Message::AdjustFontSize(-1.0),
+                    CommandId::ToggleEditorFont => Message::ToggleEditorFont,
+                    CommandId::CycleTabStyle => Message::CycleTabStyle,
                     CommandId::ToggleTheme => Message::ToggleTheme,
                     CommandId::ToggleCompactToolbar => Message::ToggleCompactToolbar,
                     CommandId::ToggleWordWrap => Message::ToggleWordWrap,
@@ -2031,8 +2408,12 @@ impl AppState {
                     CommandId::SortAsc => Message::ApplyTextTool(TextTransform::SortLinesAsc),
                     CommandId::SortDesc => Message::ApplyTextTool(TextTransform::SortLinesDesc),
                     CommandId::DedupLines => Message::ApplyTextTool(TextTransform::DeduplicateLines),
-                    CommandId::RemoveEmptyLines => Message::ApplyTextTool(TextTransform::RemoveEmptyLines),
-                    CommandId::TrimTrailing => Message::ApplyTextTool(TextTransform::TrimTrailingWhitespace),
+                    CommandId::RemoveEmptyLines => {
+                        Message::ApplyTextTool(TextTransform::RemoveEmptyLines)
+                    }
+                    CommandId::TrimTrailing => {
+                        Message::ApplyTextTool(TextTransform::TrimTrailingWhitespace)
+                    }
                     CommandId::FormatJson => Message::ApplyTextTool(TextTransform::FormatJsonPretty),
                     CommandId::MinifyJson => Message::ApplyTextTool(TextTransform::MinifyJson),
                     CommandId::ToUpper => Message::ApplyTextTool(TextTransform::ToUppercase),
@@ -2041,7 +2422,6 @@ impl AppState {
                 return self.update(next);
             }
             Message::DismissOverlays => {
-                // Close topmost overlay first (VS Code / Zed Esc layering)
                 if self.pending_modal.is_some() {
                     self.pending_modal = None;
                 } else if self.show_command_palette {
@@ -2055,7 +2435,9 @@ impl AppState {
                 } else if self.show_find_bar {
                     self.show_find_bar = false;
                     self.find_matches.clear();
+                    self.find_current_idx = None;
                 }
+                return operation::focus(primary_editor_id());
             }
             Message::AppCloseRequested(win_id) => {
                 let any_dirty = self.tabs.iter().any(|t| t.dirty);
@@ -2092,74 +2474,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_window_auto_slide_commits_edits_and_retreats_cleanly() {
-        let dir = std::env::temp_dir().join("nyanotepad_app_state_test");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("slide_test.log");
+    fn unified_editor_typing_undo_redo_indent_and_find_replace_work_seamlessly() {
+        let mut app = AppState::new_and_restore();
+        app.tabs.clear();
+        app.create_untitled_tab();
 
-        // Create a ~160 KiB file (> 2 * LARGE_WINDOW_BYTES)
-        let mut raw = String::new();
-        for i in 1..=2500 {
-            raw.push_str(&format!("line-{i:04}: payload_content_for_sliding_window_test\n"));
-        }
-        std::fs::write(&path, raw.as_bytes()).unwrap();
+        // Type lines with smart auto-indent
+        let _ = app.update(Message::EditorCmd(
+            PaneTarget::Primary,
+            EditorCommand::InsertText("    fn demo() {".into()),
+        ));
+        let _ = app.update(Message::EditorCmd(
+            PaneTarget::Primary,
+            EditorCommand::InsertNewline,
+        ));
+        let _ = app.update(Message::EditorCmd(
+            PaneTarget::Primary,
+            EditorCommand::InsertText("let x = 1;".into()),
+        ));
+        let text = app
+            .active_tab()
+            .unwrap()
+            .doc
+            .read_all_for_display(4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text, "    fn demo() {\n    let x = 1;");
 
-        let doc = Document::open(&path).unwrap();
-        let mut tab = DocumentTab {
-            id: "test_large".into(),
-            title: "slide_test.log".into(),
-            doc,
-            mode: TabViewMode::LargeVirtual {
-                content: text_editor::Content::new(),
-                window_start_byte: 0,
-                window_orig_byte_len: 0,
-                window_dirty: false,
-                approx_start_line: 1,
-                scroll_ratio: 0.0,
-                last_read_us: 0,
-                last_slide_at: None,
-            },
-            dirty: false,
-            external_change_pending: false,
-            tail_mode: false,
-            draft_file: None,
-        };
-        tab.refresh_large_viewport();
+        // Undo removes "let x = 1;"
+        let _ = app.update(Message::UndoActive);
+        let text2 = app
+            .active_tab()
+            .unwrap()
+            .doc
+            .read_all_for_display(4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text2, "    fn demo() {\n    ");
 
-        // Simulate editing inside window 0
-        if let TabViewMode::LargeVirtual {
-            content,
-            window_dirty,
-            ..
-        } = &mut tab.mode
-        {
-            let edited = content.text().replacen("line-0001:", "EDITED-0001:", 1);
-            *content = text_editor::Content::with_text(&edited);
-            *window_dirty = true;
-            tab.dirty = true;
-        }
+        // Redo brings it back
+        let _ = app.update(Message::RedoActive);
+        let text3 = app
+            .active_tab()
+            .unwrap()
+            .doc
+            .read_all_for_display(4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text3, "    fn demo() {\n    let x = 1;");
 
-        // Slide forward past the end of window 0 -> must auto-commit edit & advance window_start_byte
-        assert!(tab.slide_large_window(true));
-        if let TabViewMode::LargeVirtual {
-            window_start_byte, ..
-        } = &tab.mode
-        {
-            assert!(*window_start_byte > 0);
-        }
+        // Select all + Tab indents both lines by 4 spaces
+        let _ = app.update(Message::EditorCmd(PaneTarget::Primary, EditorCommand::SelectAll));
+        let _ = app.update(Message::EditorCmd(
+            PaneTarget::Primary,
+            EditorCommand::Tab { shift: false },
+        ));
+        let text4 = app
+            .active_tab()
+            .unwrap()
+            .doc
+            .read_all_for_display(4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text4, "        fn demo() {\n        let x = 1;");
 
-        // Slide back to window 0 -> edit made before sliding MUST still be present!
-        assert!(tab.slide_large_window(false));
-        if let TabViewMode::LargeVirtual { content, .. } = &tab.mode {
-            assert!(content.text().contains("EDITED-0001:"));
-        }
-
-        // Jump to exact line 1500
-        tab.jump_to_line(1500).unwrap();
-        if let TabViewMode::LargeVirtual { content, .. } = &tab.mode {
-            assert!(content.text().contains("line-1500:"));
-        }
-
-        let _ = std::fs::remove_file(&path);
+        // Find + single replace
+        let _ = app.update(Message::FindQueryChanged("let".into()));
+        let _ = app.update(Message::ReplaceTextChanged("const".into()));
+        let _ = app.update(Message::ReplaceCurrentMatch);
+        let text5 = app
+            .active_tab()
+            .unwrap()
+            .doc
+            .read_all_for_display(4096)
+            .unwrap()
+            .unwrap();
+        assert!(text5.contains("const x = 1;"));
     }
 }

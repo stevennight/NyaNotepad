@@ -1,17 +1,17 @@
+use crate::editor_widget::VirtualCodeEditor;
 use crate::icons;
 use crate::state::{
-    AppState, DiffPayload, DiffViewState, Message, PendingModal, SidebarMode, TabViewMode,
-    editor_scroll_id,
+    AppState, DiffPayload, DiffViewState, Message, PaneTarget, PendingModal, SidebarMode,
+    primary_editor_id, split_editor_id,
 };
 use crate::theme::{self, Palette};
-use iced::highlighter;
 use iced::widget::{
     Space, button, center, column, container, markdown, row, rule, scrollable, stack, text,
-    text_editor, text_input, vertical_slider,
+    text_input,
 };
-use iced::{Alignment, Element, Fill, Font, Length, Pixels, Theme};
+use iced::{Alignment, Element, Fill, Font, Length, Theme};
 use nyanotepad_core::diff::{ChunkDiffKind, DiffLineKind};
-use nyanotepad_core::session::ThemePreference;
+use nyanotepad_core::session::{EditorFontPreference, ThemePreference};
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let p = Palette::for_pref(state.config.theme);
@@ -468,11 +468,15 @@ fn find_replace_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
         let replace_row = row![
             text_input("替换为...", &state.replace_text)
                 .on_input(Message::ReplaceTextChanged)
-                .on_submit(Message::RunReplaceAllInActive)
+                .on_submit(Message::ReplaceCurrentMatch)
                 .style(theme::custom_input(p))
                 .width(Length::Fixed(260.0))
                 .size(12.5)
                 .padding([5, 9]),
+            button(text("替换").size(11.5))
+                .padding([4, 10])
+                .style(theme::pill_toggle(p, false))
+                .on_press(Message::ReplaceCurrentMatch),
             button(text("全部替换").size(11.5))
                 .padding([4, 10])
                 .style(theme::pill_toggle(p, true))
@@ -824,50 +828,46 @@ fn secondary_split_pane(state: &AppState, split_idx: usize, p: Palette) -> Eleme
     .padding([5, 10])
     .width(Fill);
 
-    let body_text = if let Some(tab) = state.tabs.get(split_idx) {
-        match &tab.mode {
-            TabViewMode::Normal { content, .. } | TabViewMode::LargeVirtual { content, .. } => {
-                content.text()
-            }
-        }
+    let editor_body: Element<'_, Message> = if let Some(tab) = state.tabs.get(split_idx) {
+        let is_active = state.active_pane == PaneTarget::Split;
+        let matches = if is_active {
+            state.find_matches.as_slice()
+        } else {
+            &[]
+        };
+        let active_match = if is_active {
+            state.find_current_idx
+        } else {
+            None
+        };
+        VirtualCodeEditor::new(
+            &tab.id,
+            &tab.doc,
+            &state.split_pane,
+            tab.syntax_extension(),
+            p,
+            state.config.theme,
+            state.config.font_size,
+            state.config.editor_font,
+            state.config.word_wrap,
+            matches,
+            active_match,
+            is_active,
+            |cmd| Message::EditorCmd(PaneTarget::Split, cmd),
+        )
+        .id(split_editor_id())
+        .into()
     } else {
-        String::new()
-    };
-
-    let wrapping = if state.config.word_wrap {
-        text::Wrapping::WordOrGlyph
-    } else {
-        text::Wrapping::None
-    };
-
-    let body = scrollable(
-        text(body_text)
-            .font(Font::MONOSPACE)
-            .line_height(1.45)
-            .wrapping(wrapping)
-            .size(state.config.font_size - 0.5)
-            .color(p.text_primary),
-    )
-    .style(theme::custom_scrollable(p))
-    .direction(scrollable::Direction::Both {
-        vertical: scrollable::Scrollbar::new(),
-        horizontal: scrollable::Scrollbar::new(),
-    })
-    .width(Fill)
-    .height(Fill);
-
-    column![
-        header,
-        h_divider(p),
-        container(body)
-            .style(theme::flat_surface(p.editor_bg))
-            .padding([10, 14])
+        container(text("未选择分屏标签").color(p.text_muted))
             .width(Fill)
-            .height(Fill),
-    ]
-    .width(Fill)
-    .height(Fill)
-    .into()
+            .height(Fill)
+            .into()
+    };
+
+    column![header, h_divider(p), editor_body]
+        .width(Fill)
+        .height(Fill)
+        .into()
 }
 
 fn external_change_banner(p: Palette) -> Element<'static, Message> {
@@ -1189,6 +1189,40 @@ fn settings_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
             .spacing(6)
             .align_y(Alignment::Center),
             row![
+                text("编辑器字体").size(13).color(p.text_primary),
+                Space::new().width(Fill),
+                button(
+                    text(match state.config.editor_font {
+                        EditorFontPreference::AutoMonospace => "等宽代码字体 (Menlo/Consolas)",
+                        EditorFontPreference::SystemSans => "系统默认字体",
+                    })
+                    .size(12)
+                )
+                .padding([4, 10])
+                .style(theme::pill_toggle(
+                    p,
+                    state.config.editor_font == EditorFontPreference::AutoMonospace
+                ))
+                .on_press(Message::ToggleEditorFont),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                text("Tab 缩进风格").size(13).color(p.text_primary),
+                Space::new().width(Fill),
+                button(
+                    text(if state.config.use_spaces_for_tab {
+                        format!("{} 空格", state.config.tab_width)
+                    } else {
+                        "硬制表符 (Tab)".into()
+                    })
+                    .size(12)
+                )
+                .padding([4, 10])
+                .style(theme::pill_toggle(p, true))
+                .on_press(Message::CycleTabStyle),
+            ]
+            .align_y(Alignment::Center),
+            row![
                 text("退出软件时的未保存处理").size(13).color(p.text_primary),
                 Space::new().width(Fill),
                 button(text(exit_label).size(12))
@@ -1363,36 +1397,6 @@ fn confirm_modal<'a>(
     }
 }
 
-fn is_code_syntax_ext(ext: &str) -> bool {
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "rs" | "md"
-            | "markdown"
-            | "json"
-            | "toml"
-            | "yaml"
-            | "yml"
-            | "py"
-            | "js"
-            | "ts"
-            | "jsx"
-            | "tsx"
-            | "html"
-            | "css"
-            | "sql"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "c"
-            | "cpp"
-            | "h"
-            | "hpp"
-            | "go"
-            | "java"
-            | "xml"
-    )
-}
-
 fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
     let Some(tab) = state.active_tab() else {
         return container(text("没有打开的标签页").color(p.text_muted))
@@ -1401,287 +1405,34 @@ fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
             .into();
     };
 
-    // Exact integer pixel line-height shared by BOTH text_editor and single-text gutter.
-    let font_size = state.config.font_size;
-    let line_h_px = (font_size * 1.4).round();
-    let abs_line_height = text::LineHeight::Absolute(Pixels(line_h_px));
-    let editor_pad: f32 = 12.0;
+    let is_active = state.active_pane == PaneTarget::Primary;
+    let matches = if is_active {
+        state.find_matches.as_slice()
+    } else {
+        &[]
+    };
+    let active_match = if is_active {
+        state.find_current_idx
+    } else {
+        None
+    };
 
-    match &tab.mode {
-        TabViewMode::Normal { content } => {
-            let hl_theme = match state.config.theme {
-                ThemePreference::Dark => highlighter::Theme::Base16Ocean,
-                ThemePreference::Light => highlighter::Theme::InspiredGitHub,
-            };
-            let ext = tab.syntax_extension();
-            let use_hl = is_code_syntax_ext(ext);
-            let line_count = content.line_count().max(1);
-
-            let max_display_cols = if state.config.word_wrap {
-                0
-            } else {
-                content
-                    .lines()
-                    .map(|line| {
-                        line.text
-                            .chars()
-                            .map(|c| if c.is_ascii() { 1usize } else { 2usize })
-                            .sum::<usize>()
-                    })
-                    .max()
-                    .unwrap_or(0)
-            };
-
-            let need_hscroll = !state.config.word_wrap && max_display_cols > 100;
-            let wrapping = if state.config.word_wrap {
-                text::Wrapping::WordOrGlyph
-            } else {
-                text::Wrapping::None
-            };
-
-            // CRITICAL: `height(Length::Shrink)` lets the single outer vertical `scrollable`
-            // own vertical scrolling for BOTH gutter and text_editor in 100% pixel lockstep!
-            let editor_pane: Element<'_, Message> = if need_hscroll {
-                let char_px = font_size * 0.64;
-                let content_width = ((max_display_cols as f32) * char_px + 160.0).max(1200.0);
-                let inner: Element<'_, Message> = if use_hl {
-                    text_editor(content)
-                        .on_action(Message::EditorAction)
-                        .line_height(abs_line_height)
-                        .highlight(ext, hl_theme)
-                        .style(theme::seamless_editor(p))
-                        .wrapping(wrapping)
-                        .size(font_size)
-                        .padding(editor_pad)
-                        .width(content_width)
-                        .height(Length::Shrink)
-                        .min_height(560.0)
-                        .into()
-                } else {
-                    text_editor(content)
-                        .on_action(Message::EditorAction)
-                        .line_height(abs_line_height)
-                        .style(theme::seamless_editor(p))
-                        .wrapping(wrapping)
-                        .size(font_size)
-                        .padding(editor_pad)
-                        .width(content_width)
-                        .height(Length::Shrink)
-                        .min_height(560.0)
-                        .into()
-                };
-                scrollable(inner)
-                    .style(theme::custom_scrollable(p))
-                    .direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::new(),
-                    ))
-                    .width(Fill)
-                    .into()
-            } else if use_hl {
-                text_editor(content)
-                    .on_action(Message::EditorAction)
-                    .line_height(abs_line_height)
-                    .highlight(ext, hl_theme)
-                    .style(theme::seamless_editor(p))
-                    .wrapping(wrapping)
-                    .size(font_size)
-                    .padding(editor_pad)
-                    .height(Length::Shrink)
-                    .min_height(560.0)
-                    .into()
-            } else {
-                text_editor(content)
-                    .on_action(Message::EditorAction)
-                    .line_height(abs_line_height)
-                    .style(theme::seamless_editor(p))
-                    .wrapping(wrapping)
-                    .size(font_size)
-                    .padding(editor_pad)
-                    .height(Length::Shrink)
-                    .min_height(560.0)
-                    .into()
-            };
-
-            let content_row: Element<'_, Message> = if state.config.word_wrap {
-                editor_pane
-            } else {
-                let gutter = build_unified_gutter(
-                    1,
-                    line_count,
-                    font_size,
-                    abs_line_height,
-                    editor_pad,
-                    56.0,
-                    p,
-                );
-                row![gutter, v_divider(p), editor_pane]
-                    .spacing(0)
-                    .width(Fill)
-                    .into()
-            };
-
-            scrollable(content_row)
-                .id(editor_scroll_id())
-                .style(theme::custom_scrollable(p))
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new(),
-                ))
-                .width(Fill)
-                .height(Fill)
-                .into()
-        }
-        TabViewMode::LargeVirtual {
-            content,
-            approx_start_line,
-            scroll_ratio,
-            ..
-        } => {
-            let line_count = content.line_count().max(1);
-            let start_ln = (*approx_start_line).max(1);
-
-            let max_display_cols = if state.config.word_wrap {
-                0
-            } else {
-                content
-                    .lines()
-                    .map(|line| {
-                        line.text
-                            .chars()
-                            .map(|c| if c.is_ascii() { 1usize } else { 2usize })
-                            .sum::<usize>()
-                    })
-                    .max()
-                    .unwrap_or(0)
-            };
-
-            let need_hscroll = !state.config.word_wrap && max_display_cols > 100;
-            let wrapping = if state.config.word_wrap {
-                text::Wrapping::WordOrGlyph
-            } else {
-                text::Wrapping::None
-            };
-
-            let editor_pane: Element<'_, Message> = if need_hscroll {
-                let char_px = font_size * 0.64;
-                let content_width = ((max_display_cols as f32) * char_px + 160.0).max(1200.0);
-                let editor = text_editor(content)
-                    .on_action(Message::EditorAction)
-                    .line_height(abs_line_height)
-                    .style(theme::seamless_editor(p))
-                    .wrapping(wrapping)
-                    .size(font_size)
-                    .padding(editor_pad)
-                    .width(content_width)
-                    .height(Length::Shrink)
-                    .min_height(560.0);
-
-                scrollable(editor)
-                    .style(theme::custom_scrollable(p))
-                    .direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::new(),
-                    ))
-                    .width(Fill)
-                    .into()
-            } else {
-                text_editor(content)
-                    .on_action(Message::EditorAction)
-                    .line_height(abs_line_height)
-                    .style(theme::seamless_editor(p))
-                    .wrapping(wrapping)
-                    .size(font_size)
-                    .padding(editor_pad)
-                    .height(Length::Shrink)
-                    .min_height(560.0)
-                    .into()
-            };
-
-            let content_row: Element<'_, Message> = if state.config.word_wrap {
-                editor_pane
-            } else {
-                let gutter = build_unified_gutter(
-                    start_ln,
-                    line_count,
-                    font_size,
-                    abs_line_height,
-                    editor_pad,
-                    82.0,
-                    p,
-                );
-                row![gutter, v_divider(p), editor_pane]
-                    .spacing(0)
-                    .width(Fill)
-                    .into()
-            };
-
-            let main_scroller = scrollable(content_row)
-                .id(editor_scroll_id())
-                .style(theme::custom_scrollable(p))
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new(),
-                ))
-                .on_scroll(|vp| Message::LargeViewportScrolled(vp.relative_offset().y))
-                .width(Fill)
-                .height(Fill);
-
-            // Right-edge sleek global file-position bar (top = 0% start, bottom = 100% end)
-            let v_bar = container(
-                vertical_slider(0.0..=1.0, 1.0 - *scroll_ratio, |v| {
-                    Message::LargeScrollChanged(1.0 - v)
-                })
-                .step(0.0001)
-                .width(10.0)
-                .style(theme::custom_vertical_scrollbar(p)),
-            )
-            .style(theme::flat_surface(p.gutter_bg))
-            .padding([6, 2])
-            .width(Length::Fixed(14.0))
-            .height(Fill);
-
-            row![main_scroller, v_divider(p), v_bar]
-                .spacing(0)
-                .width(Fill)
-                .height(Fill)
-                .into()
-        }
-    }
-}
-
-/// Single `text` widget gutter rendered by the exact same `cosmic-text` engine and
-/// `LineHeight::Absolute` as `text_editor`, scrolling inside the same outer `scrollable`.
-fn build_unified_gutter<'a>(
-    start_line_num: u64,
-    line_count: usize,
-    font_size: f32,
-    abs_line_height: text::LineHeight,
-    pad: f32,
-    width: f32,
-    p: Palette,
-) -> Element<'a, Message> {
-    let mut buf = String::with_capacity(line_count * 6);
-    for i in 0..line_count {
-        if i > 0 {
-            buf.push('\n');
-        }
-        buf.push_str(&(start_line_num + i as u64).to_string());
-    }
-
-    container(
-        text(buf)
-            .line_height(abs_line_height)
-            .wrapping(text::Wrapping::None)
-            .size(font_size)
-            .align_x(Alignment::End)
-            .width(Fill)
-            .color(p.text_muted),
+    VirtualCodeEditor::new(
+        &tab.id,
+        &tab.doc,
+        &tab.pane,
+        tab.syntax_extension(),
+        p,
+        state.config.theme,
+        state.config.font_size,
+        state.config.editor_font,
+        state.config.word_wrap,
+        matches,
+        active_match,
+        is_active,
+        |cmd| Message::EditorCmd(PaneTarget::Primary, cmd),
     )
-    .style(theme::flat_surface(p.gutter_bg))
-    .padding(iced::Padding {
-        top: pad,
-        right: 10.0,
-        bottom: pad,
-        left: 6.0,
-    })
-    .width(Length::Fixed(width))
+    .id(primary_editor_id())
     .into()
 }
 
@@ -1694,55 +1445,49 @@ fn status_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
             .into();
     };
 
-    let cursor_info = match &tab.mode {
-        TabViewMode::Normal { content, .. } => {
-            let pos = content.cursor().position;
-            let sel = content
-                .selection()
-                .map(|s| format!(" (选中 {} 字符)", s.chars().count()))
-                .unwrap_or_default();
-            format!(
-                "Ln {}, Col {}{} · 共 {} 行 · ",
-                pos.line + 1,
-                pos.column + 1,
-                sel,
-                content.line_count()
-            )
-        }
-        TabViewMode::LargeVirtual {
-            content,
-            approx_start_line,
-            scroll_ratio,
-            last_read_us,
-            ..
-        } => {
-            let pos = content.cursor().position;
-            let sel = content
-                .selection()
-                .map(|s| format!(" (选中 {} 字符)", s.chars().count()))
-                .unwrap_or_default();
-            format!(
-                "~Ln {}, Col {}{} ({:.1}%, {}µs) · ",
-                approx_start_line + pos.line as u64,
-                pos.column + 1,
-                sel,
-                scroll_ratio * 100.0,
-                last_read_us
-            )
+    let (pane, target_tab) = match state.active_pane {
+        PaneTarget::Primary => (&tab.pane, tab),
+        PaneTarget::Split => {
+            if let Some(st) = state.split_tab.and_then(|i| state.tabs.get(i)) {
+                (&state.split_pane, st)
+            } else {
+                (&tab.pane, tab)
+            }
         }
     };
-    let mode_text = if tab.is_large_mode() {
-        let cached_mib = tab
+
+    let (ln_0, col_0, exact) = target_tab
+        .doc
+        .line_and_col_at_byte(pane.cursor_byte)
+        .unwrap_or((0, 0, false));
+    let ln_prefix = if exact { "" } else { "~" };
+    let total_lines = target_tab.doc.estimated_total_lines();
+    let total_prefix = if target_tab.doc.is_indexed() { "" } else { "~" };
+    let sel_info = pane
+        .selection_range()
+        .map(|(lo, hi)| format!(" (选中 {} B)", hi - lo))
+        .unwrap_or_default();
+
+    let cursor_info = format!(
+        "{ln_prefix}Ln {}, Col {}{} · 共 {total_prefix}{} 行 · ",
+        ln_0 + 1,
+        col_0 + 1,
+        sel_info,
+        total_lines
+    );
+
+    let mode_text = if target_tab.is_large_file() {
+        let cached_mib = target_tab
             .doc
             .buffer()
             .original_source()
             .map(|s| s.cached_bytes() as f64 / (1024.0 * 1024.0))
             .unwrap_or(0.0);
-        format!("大文件窗口 ({cached_mib:.1} MiB缓存)")
+        format!("虚拟视口 ({cached_mib:.1} MiB缓存)")
     } else {
-        tab.syntax_extension().to_string()
+        target_tab.syntax_extension().to_string()
     };
-    let size_text = format_bytes(tab.doc.total_bytes());
+    let size_text = format_bytes(target_tab.doc.total_bytes());
     let wrap_text = if state.config.word_wrap {
         "换行: 开"
     } else {
@@ -1761,15 +1506,15 @@ fn status_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
                 .color(p.text_muted),
             Space::new().width(Fill),
             text(&state.status_toast).size(11.5).color(p.accent),
-            button(text(if tab.tail_mode { "Tail: 开" } else { "Tail: 关" }).size(11))
+            button(text(if target_tab.tail_mode { "Tail: 开" } else { "Tail: 关" }).size(11))
                 .padding([2, 7])
-                .style(theme::pill_toggle(p, tab.tail_mode))
+                .style(theme::pill_toggle(p, target_tab.tail_mode))
                 .on_press(Message::ToggleTailMode),
-            button(text(tab.doc.encoding().name()).size(11.5).color(p.text_primary))
+            button(text(target_tab.doc.encoding().name()).size(11.5).color(p.text_primary))
                 .padding([2, 7])
                 .style(theme::ghost_button(p))
                 .on_press(Message::CycleEncoding),
-            button(text(tab.doc.line_ending().name()).size(11.5).color(p.text_primary))
+            button(text(target_tab.doc.line_ending().name()).size(11.5).color(p.text_primary))
                 .padding([2, 7])
                 .style(theme::ghost_button(p))
                 .on_press(Message::CycleLineEnding),
