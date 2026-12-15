@@ -1,4 +1,6 @@
-use crate::editor_widget::{ClickKind, EditorCommand, EditorPaneState, MoveKind};
+use crate::editor_widget::{
+    ClickKind, EditorCommand, EditorPaneState, MoveKind, comment_prefix_for_ext, max_scroll_lines,
+};
 use crate::jobs;
 use iced::widget::{Id, markdown, operation, scrollable};
 use iced::{Task, window};
@@ -210,6 +212,19 @@ pub struct DiffViewState {
 }
 
 #[derive(Debug, Clone)]
+pub enum ContextMenuKind {
+    Editor { target: PaneTarget },
+    Tab { idx: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub x: f32,
+    pub y: f32,
+    pub kind: ContextMenuKind,
+}
+
+#[derive(Debug, Clone)]
 pub enum PendingModal {
     CloseDirtyTab(usize),
     ExitWithDirtyTabs(window::Id),
@@ -255,6 +270,14 @@ pub enum Message {
     EditorCmd(PaneTarget, EditorCommand),
     UndoActive,
     RedoActive,
+    ToggleCommentActive,
+    MoveLinesActive(bool),
+    ContextCopy,
+    ContextCut,
+    ContextPasteRequest,
+    ContextPasteApply(Option<String>),
+    ContextFindSelection,
+    CloseContextMenu,
 
     // Go to Line
     OpenGotoLine,
@@ -521,6 +544,7 @@ pub struct AppState {
     pub command_query: String,
     pub command_selected_idx: usize,
     pub pending_modal: Option<PendingModal>,
+    pub context_menu: Option<ContextMenuState>,
     pub hovered_file: Option<PathBuf>,
 }
 
@@ -584,6 +608,7 @@ impl AppState {
             command_query: String::new(),
             command_selected_idx: 0,
             pending_modal: None,
+            context_menu: None,
             hovered_file: None,
         };
 
@@ -1275,6 +1300,33 @@ impl AppState {
 
         if matches!(cmd, EditorCommand::Focus) {
             self.active_pane = target;
+            self.context_menu = None;
+            return;
+        }
+        if let EditorCommand::ZoomFont(delta) = cmd {
+            let _ = self.update(Message::AdjustFontSize(delta));
+            return;
+        }
+        if let EditorCommand::ContextMenu { x, y, byte_offset } = cmd {
+            self.active_pane = target;
+            // If right-click is outside existing selection, move cursor to clicked spot
+            let tab = &mut self.tabs[tab_idx];
+            let pane: &mut EditorPaneState = match target {
+                PaneTarget::Primary => &mut tab.pane,
+                PaneTarget::Split => &mut self.split_pane,
+            };
+            let inside_sel = pane
+                .selection_range()
+                .is_some_and(|(lo, hi)| byte_offset >= lo && byte_offset <= hi);
+            if !inside_sel {
+                pane.cursor_byte = byte_offset.clamp(tab.doc.content_start_byte(), tab.doc.total_bytes());
+                pane.anchor_byte = None;
+            }
+            self.context_menu = Some(ContextMenuState {
+                x,
+                y,
+                kind: ContextMenuKind::Editor { target },
+            });
             return;
         }
 
@@ -1307,6 +1359,7 @@ impl AppState {
         let mut toast: Option<String> = None;
         let mut wal_ops: Vec<EditOp> = Vec::new();
         let mut did_edit = false;
+        let comment_prefix = comment_prefix_for_ext(self.tabs[tab_idx].syntax_extension());
 
         let tab = &mut self.tabs[tab_idx];
         let pane: &mut EditorPaneState = match target {
@@ -1331,7 +1384,8 @@ impl AppState {
                 delta_lines,
                 delta_x_px,
             } => {
-                let max_scroll = tab.doc.estimated_total_lines().saturating_sub(1) as f64;
+                let max_scroll =
+                    max_scroll_lines(tab.doc.estimated_total_lines(), pane.viewport_rows);
                 pane.scroll_y_lines = (pane.scroll_y_lines + delta_lines).clamp(0.0, max_scroll);
                 if !word_wrap {
                     let max_sx = (pane.max_line_width + 80.0 - pane.viewport_width).max(0.0);
@@ -1341,7 +1395,8 @@ impl AppState {
                 }
             }
             EditorCommand::ScrollToLine(line) => {
-                let max_scroll = tab.doc.estimated_total_lines().saturating_sub(1) as f64;
+                let max_scroll =
+                    max_scroll_lines(tab.doc.estimated_total_lines(), pane.viewport_rows);
                 pane.scroll_y_lines = line.clamp(0.0, max_scroll);
             }
             EditorCommand::ScrollToX(x) => {
@@ -1799,6 +1854,42 @@ impl AppState {
                     did_edit = true;
                 }
             }
+            EditorCommand::ToggleComment => {
+                let (lo, hi) = pane
+                    .selection_range()
+                    .unwrap_or((pane.cursor_byte, pane.cursor_byte));
+                if let Ok((new_cur, new_anchor, ops)) =
+                    tab.doc
+                        .toggle_line_comment(lo, hi, pane.cursor_byte, comment_prefix)
+                    && !ops.is_empty()
+                {
+                    pane.cursor_byte = new_cur;
+                    pane.anchor_byte = new_anchor;
+                    pane.preferred_col = None;
+                    tab.dirty = tab.doc.is_dirty();
+                    pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    wal_ops = ops;
+                    did_edit = true;
+                }
+            }
+            EditorCommand::MoveLines { up } => {
+                let (lo, hi) = pane
+                    .selection_range()
+                    .unwrap_or((pane.cursor_byte, pane.cursor_byte));
+                if let Ok((new_cur, new_anchor, ops)) =
+                    tab.doc.move_lines_vertical(lo, hi, pane.cursor_byte, up)
+                    && !ops.is_empty()
+                {
+                    pane.cursor_byte = new_cur;
+                    pane.anchor_byte = new_anchor;
+                    pane.preferred_col = None;
+                    tab.dirty = tab.doc.is_dirty();
+                    pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
+                    wal_ops = ops;
+                    did_edit = true;
+                }
+            }
+            EditorCommand::ZoomFont(_) | EditorCommand::ContextMenu { .. } => {}
         }
 
         // Persist incremental WAL frames immediately (O(edit_size), microseconds, never full-file copy!)
@@ -2171,12 +2262,81 @@ impl AppState {
                 self.handle_editor_command(target, cmd);
             }
             Message::UndoActive => {
+                self.context_menu = None;
                 let target = self.active_pane;
                 self.handle_editor_command(target, EditorCommand::Undo);
             }
             Message::RedoActive => {
+                self.context_menu = None;
                 let target = self.active_pane;
                 self.handle_editor_command(target, EditorCommand::Redo);
+            }
+            Message::ToggleCommentActive => {
+                self.context_menu = None;
+                let target = self.active_pane;
+                self.handle_editor_command(target, EditorCommand::ToggleComment);
+            }
+            Message::MoveLinesActive(up) => {
+                self.context_menu = None;
+                let target = self.active_pane;
+                self.handle_editor_command(target, EditorCommand::MoveLines { up });
+            }
+            Message::ContextCopy => {
+                self.context_menu = None;
+                let idx = self.focused_tab_index();
+                if let Some(tab) = self.tabs.get(idx) {
+                    let pane = match self.active_pane {
+                        PaneTarget::Primary => &tab.pane,
+                        PaneTarget::Split => &self.split_pane,
+                    };
+                    if let Some((lo, hi)) = pane.selection_range()
+                        && let Ok((copied, truncated)) =
+                            tab.doc.read_selection_capped(lo, hi, 32 * 1024 * 1024)
+                    {
+                        self.status_toast = if truncated {
+                            "选区过大，已复制前 32 MiB".into()
+                        } else {
+                            "已复制到剪贴板".into()
+                        };
+                        return iced::clipboard::write(copied);
+                    }
+                }
+            }
+            Message::ContextCut => {
+                self.context_menu = None;
+                let idx = self.focused_tab_index();
+                let target = self.active_pane;
+                let copied_opt = self.tabs.get(idx).and_then(|tab| {
+                    let pane = match target {
+                        PaneTarget::Primary => &tab.pane,
+                        PaneTarget::Split => &self.split_pane,
+                    };
+                    let (lo, hi) = pane.selection_range()?;
+                    tab.doc
+                        .read_selection_capped(lo, hi, 32 * 1024 * 1024)
+                        .ok()
+                        .map(|(s, _)| s)
+                });
+                if let Some(copied) = copied_opt {
+                    self.handle_editor_command(target, EditorCommand::Cut);
+                    return iced::clipboard::write(copied);
+                }
+            }
+            Message::ContextPasteRequest => {
+                self.context_menu = None;
+                return iced::clipboard::read().map(Message::ContextPasteApply);
+            }
+            Message::ContextPasteApply(Some(text)) => {
+                let target = self.active_pane;
+                self.handle_editor_command(target, EditorCommand::Paste(text));
+            }
+            Message::ContextPasteApply(None) => {}
+            Message::ContextFindSelection => {
+                self.context_menu = None;
+                return self.update(Message::OpenFindBar(false));
+            }
+            Message::CloseContextMenu => {
+                self.context_menu = None;
             }
             Message::OpenGotoLine => {
                 self.show_goto_line = true;
@@ -2926,7 +3086,9 @@ impl AppState {
                 return self.update(next);
             }
             Message::DismissOverlays => {
-                if self.pending_modal.is_some() {
+                if self.context_menu.is_some() {
+                    self.context_menu = None;
+                } else if self.pending_modal.is_some() {
                     self.pending_modal = None;
                 } else if self.show_command_palette {
                     self.show_command_palette = false;

@@ -38,10 +38,12 @@ pub fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
         state.config.theme,
         state.config.font_size,
         state.config.editor_font,
+        state.config.tab_width,
         state.config.word_wrap,
         matches,
         active_match,
         is_active,
+        state.split_tab.is_some(),
         |cmd| Message::EditorCmd(PaneTarget::Primary, cmd),
     )
     .id(primary_editor_id())
@@ -102,10 +104,12 @@ pub fn secondary_split_pane(state: &AppState, split_idx: usize, p: Palette) -> E
             state.config.theme,
             state.config.font_size,
             state.config.editor_font,
+            state.config.tab_width,
             state.config.word_wrap,
             matches,
             active_match,
             is_active,
+            true,
             |cmd| Message::EditorCmd(PaneTarget::Split, cmd),
         )
         .id(split_editor_id())

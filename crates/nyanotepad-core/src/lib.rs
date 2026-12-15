@@ -1196,6 +1196,209 @@ impl Document {
         Ok((new_cursor.min(self.total_bytes()), new_anchor, ops))
     }
 
+    /// Toggle line comment (e.g. `//`, `#`, `--`) on all lines intersecting `[sel_start..sel_end]`
+    /// as ONE atomic undo transaction.
+    pub fn toggle_line_comment(
+        &mut self,
+        sel_start: u64,
+        sel_end: u64,
+        cursor_before: u64,
+        prefix: &str,
+    ) -> Result<(u64, Option<u64>, Vec<EditOp>)> {
+        let content_start = self.content_start_byte();
+        let lo = sel_start.min(sel_end).clamp(content_start, self.total_bytes());
+        let hi = sel_start.max(sel_end).clamp(content_start, self.total_bytes());
+
+        let mut lines = Vec::new();
+        let (first_start, _, mut next_start) = self.line_bounds_at(lo);
+        lines.push(self.read_line_at_byte(first_start, 16384)?);
+        while next_start < hi && lines.len() < 5000 {
+            let line = self.read_line_at_byte(next_start, 16384)?;
+            if lines.last().is_some_and(|l| l.byte_start == line.byte_start) {
+                break;
+            }
+            let nf = line.byte_end_full;
+            lines.push(line);
+            if nf <= next_start {
+                break;
+            }
+            next_start = nf;
+        }
+
+        let non_empty: Vec<&ViewportLine> = lines
+            .iter()
+            .filter(|l| !l.text.trim().is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return Ok((
+                cursor_before,
+                if sel_start != sel_end { Some(sel_start) } else { None },
+                Vec::new(),
+            ));
+        }
+
+        let all_commented = non_empty
+            .iter()
+            .all(|l| l.text.trim_start().starts_with(prefix));
+
+        let prefix_with_space = format!("{prefix} ");
+        let prefix_sp_bytes = self.encoding.encode_checked(&prefix_with_space)?;
+        let prefix_only_bytes = self.encoding.encode_checked(prefix)?;
+
+        let mut edits: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+        let mut total_delta: i64 = 0;
+
+        for line in lines.iter().rev() {
+            if line.text.trim().is_empty() && lines.len() > 1 {
+                continue;
+            }
+            let first_non_ws_char = line
+                .text
+                .chars()
+                .position(|c| !c.is_whitespace())
+                .unwrap_or(0);
+            let ins_off = line.byte_offset_for_char(first_non_ws_char);
+
+            if all_commented {
+                let trimmed = line.text.trim_start();
+                let remove_bytes = if trimmed.starts_with(&prefix_with_space) {
+                    prefix_sp_bytes.len() as u64
+                } else if trimmed.starts_with(prefix) {
+                    prefix_only_bytes.len() as u64
+                } else {
+                    0
+                };
+                if remove_bytes > 0 {
+                    edits.push((ins_off, remove_bytes, Vec::new()));
+                    total_delta -= remove_bytes as i64;
+                }
+            } else {
+                edits.push((ins_off, 0, prefix_sp_bytes.clone()));
+                total_delta += prefix_sp_bytes.len() as i64;
+            }
+        }
+
+        if edits.is_empty() {
+            return Ok((
+                cursor_before,
+                if sel_start != sel_end { Some(sel_start) } else { None },
+                Vec::new(),
+            ));
+        }
+
+        let new_cursor = (cursor_before as i64 + total_delta)
+            .max(content_start as i64) as u64;
+        let ops = self
+            .buffer
+            .apply_group(&edits, cursor_before, new_cursor, None)?;
+        self.refresh_missing_piece_breaks();
+        let new_anchor = if sel_start != sel_end {
+            Some(first_start.min(self.total_bytes()))
+        } else {
+            None
+        };
+        Ok((new_cursor.min(self.total_bytes()), new_anchor, ops))
+    }
+
+    /// Move the current line or selected line block up or down by 1 logical line
+    /// as ONE atomic undo transaction (O(block_size), works on any file size).
+    pub fn move_lines_vertical(
+        &mut self,
+        sel_start: u64,
+        sel_end: u64,
+        cursor_before: u64,
+        move_up: bool,
+    ) -> Result<(u64, Option<u64>, Vec<EditOp>)> {
+        let content_start = self.content_start_byte();
+        let total = self.total_bytes();
+        let lo = sel_start.min(sel_end).clamp(content_start, total);
+        let hi = sel_start.max(sel_end).clamp(content_start, total);
+
+        let (block_start, _, _) = self.line_bounds_at(lo);
+        let hi_probe = if hi > lo && hi > content_start {
+            let (ls, _, _) = self.line_bounds_at(hi);
+            if ls == hi { self.prev_char_boundary(hi) } else { hi }
+        } else {
+            hi
+        };
+        let (_, block_end_content, block_end_full) = self.line_bounds_at(hi_probe);
+
+        let eol_bytes = self.encoding.newline_bytes(self.line_ending);
+
+        if move_up {
+            if block_start <= content_start {
+                return Ok((
+                    cursor_before,
+                    if sel_start != sel_end { Some(sel_start) } else { None },
+                    Vec::new(),
+                ));
+            }
+            let prev_end = self.prev_char_boundary(block_start);
+            let (prev_start, prev_end_content, _) = self.line_bounds_at(prev_end);
+            let prev_content = self
+                .buffer
+                .read_range(prev_start, (prev_end_content - prev_start) as usize)?;
+            let block_content = self
+                .buffer
+                .read_range(block_start, (block_end_content - block_start) as usize)?;
+
+            let mut replacement =
+                Vec::with_capacity(block_content.len() + eol_bytes.len() + prev_content.len());
+            replacement.extend_from_slice(&block_content);
+            replacement.extend_from_slice(&eol_bytes);
+            replacement.extend_from_slice(&prev_content);
+
+            let span_len = block_end_content - prev_start;
+            let shift = (block_start - prev_start) as i64;
+            let new_cursor = (cursor_before as i64 - shift).max(prev_start as i64) as u64;
+            let ops = self
+                .buffer
+                .apply_group(&[(prev_start, span_len, replacement)], cursor_before, new_cursor, None)?;
+            self.refresh_missing_piece_breaks();
+            let new_anchor = if sel_start != sel_end {
+                Some((sel_start as i64 - shift).max(prev_start as i64) as u64)
+            } else {
+                None
+            };
+            Ok((new_cursor.min(self.total_bytes()), new_anchor, ops))
+        } else {
+            if block_end_full >= total {
+                return Ok((
+                    cursor_before,
+                    if sel_start != sel_end { Some(sel_start) } else { None },
+                    Vec::new(),
+                ));
+            }
+            let (next_start, next_end_content, _) = self.line_bounds_at(block_end_full);
+            let next_content = self
+                .buffer
+                .read_range(next_start, (next_end_content - next_start) as usize)?;
+            let block_content = self
+                .buffer
+                .read_range(block_start, (block_end_content - block_start) as usize)?;
+
+            let mut replacement =
+                Vec::with_capacity(next_content.len() + eol_bytes.len() + block_content.len());
+            replacement.extend_from_slice(&next_content);
+            replacement.extend_from_slice(&eol_bytes);
+            replacement.extend_from_slice(&block_content);
+
+            let span_len = next_end_content - block_start;
+            let shift = (next_content.len() + eol_bytes.len()) as u64;
+            let new_cursor = (cursor_before + shift).min(self.total_bytes());
+            let ops = self
+                .buffer
+                .apply_group(&[(block_start, span_len, replacement)], cursor_before, new_cursor, None)?;
+            self.refresh_missing_piece_breaks();
+            let new_anchor = if sel_start != sel_end {
+                Some((sel_start + shift).min(self.total_bytes()))
+            } else {
+                None
+            };
+            Ok((new_cursor.min(self.total_bytes()), new_anchor, ops))
+        }
+    }
+
     /// Undo one compound edit group, refreshing exact line breaks.
     pub fn undo_with_cursor(&mut self) -> Result<Option<(u64, Vec<EditOp>)>> {
         let res = self.buffer.undo_with_cursor()?;

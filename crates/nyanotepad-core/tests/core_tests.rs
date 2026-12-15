@@ -655,3 +655,39 @@ fn two_phase_async_save_via_snapshot_commits_atomically() {
     doc.undo_with_cursor().unwrap().unwrap();
     assert_eq!(doc.read_all_for_display(1024).unwrap().unwrap(), "hello\nworld\n");
 }
+
+#[test]
+fn toggle_line_comment_and_move_lines_vertical_are_single_undo_steps() {
+    let mut doc = Document::new_untitled();
+    doc.apply_text_edit(0, 0, "    let a = 1;\n    let b = 2;\n    let c = 3;", 0, None)
+        .unwrap();
+
+    // Toggle comment on lines 1..2
+    let (cur, _, _) = doc.toggle_line_comment(0, 20, 20, "//").unwrap();
+    assert_eq!(
+        doc.read_all_for_display(1024).unwrap().unwrap(),
+        "    // let a = 1;\n    // let b = 2;\n    let c = 3;"
+    );
+
+    // Toggle comment again removes `// `
+    let _ = doc.toggle_line_comment(0, cur, cur, "//").unwrap();
+    assert_eq!(
+        doc.read_all_for_display(1024).unwrap().unwrap(),
+        "    let a = 1;\n    let b = 2;\n    let c = 3;"
+    );
+
+    // Move line 2 down past line 3
+    let (off_l2, _, _) = doc.byte_offset_of_line_fast(1).unwrap();
+    let (moved_cur, _, _) = doc.move_lines_vertical(off_l2, off_l2, off_l2, false).unwrap();
+    assert_eq!(
+        doc.read_all_for_display(1024).unwrap().unwrap(),
+        "    let a = 1;\n    let c = 3;\n    let b = 2;"
+    );
+
+    // Move it back up
+    let _ = doc.move_lines_vertical(moved_cur, moved_cur, moved_cur, true).unwrap();
+    assert_eq!(
+        doc.read_all_for_display(1024).unwrap().unwrap(),
+        "    let a = 1;\n    let b = 2;\n    let c = 3;"
+    );
+}

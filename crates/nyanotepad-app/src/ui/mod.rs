@@ -133,7 +133,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .width(Fill)
         .height(Fill);
 
-    // Centered modal overlays (topmost priority: confirm dialog > command palette > settings > goto line)
+    // Centered modal overlays (topmost priority: confirm dialog > command palette > settings > goto line > context menu)
     if let Some(modal) = &state.pending_modal {
         stack![base, overlays::floating_overlay(overlays::confirm_modal(state, modal, p))].into()
     } else if state.show_command_palette {
@@ -142,6 +142,8 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         stack![base, overlays::floating_overlay(overlays::settings_panel(state, p))].into()
     } else if state.show_goto_line {
         stack![base, overlays::floating_overlay(overlays::goto_line_modal(state, p))].into()
+    } else if let Some(menu) = &state.context_menu {
+        stack![base, overlays::context_menu_overlay(state, menu, p)].into()
     } else {
         base.into()
     }

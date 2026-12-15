@@ -86,6 +86,27 @@ pub fn is_code_syntax_ext(ext: &str) -> bool {
     )
 }
 
+pub fn comment_prefix_for_ext(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "py" | "toml" | "yaml" | "yml" | "sh" | "bash" | "zsh" | "ini" | "conf" | "rb" | "pl"
+        | "r" | "dockerfile" => "#",
+        "sql" | "lua" | "hs" => "--",
+        _ => "//",
+    }
+}
+
+/// Unified scroll upper bound: short files (`total_lines <= viewport_rows`) NEVER scroll off-screen;
+/// longer files keep comfortable scroll-beyond-last-line padding like VS Code / Sublime.
+pub fn max_scroll_lines(total_lines: u64, viewport_rows: usize) -> f64 {
+    let rows = viewport_rows.max(1) as u64;
+    if total_lines <= rows {
+        0.0
+    } else {
+        let keep_visible = ((rows as f64) * 0.35).max(3.0).min(rows as f64);
+        (total_lines as f64 - keep_visible).max(0.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickKind {
     Single,
@@ -162,6 +183,16 @@ pub enum EditorCommand {
     Redo,
     DuplicateLine,
     DeleteLine,
+    ToggleComment,
+    MoveLines {
+        up: bool,
+    },
+    ZoomFont(f32),
+    ContextMenu {
+        x: f32,
+        y: f32,
+        byte_offset: u64,
+    },
 }
 
 /// Persistent per-tab / per-pane viewport & cursor state (completely decoupled from widget tree).
@@ -226,7 +257,7 @@ impl EditorPaneState {
         if let Some(a) = self.anchor_byte {
             self.anchor_byte = Some(a.clamp(start, total));
         }
-        let max_scroll = doc.estimated_total_lines().saturating_sub(1) as f64;
+        let max_scroll = max_scroll_lines(doc.estimated_total_lines(), self.viewport_rows);
         self.scroll_y_lines = self.scroll_y_lines.clamp(0.0, max_scroll);
         self.scroll_x_px = self.scroll_x_px.max(0.0);
     }
@@ -266,7 +297,7 @@ impl EditorPaneState {
             self.scroll_y_lines = (line_f - rows + margin + 1.0).max(0.0);
         }
 
-        let max_scroll = doc.estimated_total_lines().saturating_sub(1) as f64;
+        let max_scroll = max_scroll_lines(doc.estimated_total_lines(), self.viewport_rows);
         self.scroll_y_lines = self.scroll_y_lines.clamp(0.0, max_scroll);
 
         if word_wrap {
@@ -305,7 +336,7 @@ impl EditorPaneState {
     /// Center the target 0-based line roughly in the upper third of the viewport.
     pub fn center_on_line(&mut self, doc: &Document, line_0based: u64) {
         let rows = self.viewport_rows.max(4) as f64;
-        let max_scroll = doc.estimated_total_lines().saturating_sub(1) as f64;
+        let max_scroll = max_scroll_lines(doc.estimated_total_lines(), self.viewport_rows);
         self.scroll_y_lines = (line_0based as f64 - rows * 0.28).clamp(0.0, max_scroll);
         self.scroll_x_px = 0.0;
     }
@@ -324,10 +355,12 @@ pub struct VirtualCodeEditor<'a, Message> {
     theme_pref: ThemePreference,
     font_size: f32,
     font_pref: EditorFontPreference,
+    tab_width: usize,
     word_wrap: bool,
     search_matches: &'a [SearchMatch],
     active_match_idx: Option<usize>,
     is_active_pane: bool,
+    show_pane_focus_bar: bool,
     on_command: Box<dyn Fn(EditorCommand) -> Message + 'a>,
 }
 
@@ -342,10 +375,12 @@ impl<'a, Message> VirtualCodeEditor<'a, Message> {
         theme_pref: ThemePreference,
         font_size: f32,
         font_pref: EditorFontPreference,
+        tab_width: usize,
         word_wrap: bool,
         search_matches: &'a [SearchMatch],
         active_match_idx: Option<usize>,
         is_active_pane: bool,
+        show_pane_focus_bar: bool,
         on_command: impl Fn(EditorCommand) -> Message + 'a,
     ) -> Self {
         Self {
@@ -358,10 +393,12 @@ impl<'a, Message> VirtualCodeEditor<'a, Message> {
             theme_pref,
             font_size,
             font_pref,
+            tab_width: tab_width.clamp(2, 8),
             word_wrap,
             search_matches,
             active_match_idx,
             is_active_pane,
+            show_pane_focus_bar,
             on_command: Box::new(on_command),
         }
     }
@@ -409,13 +446,16 @@ impl<'a, Message> VirtualCodeEditor<'a, Message> {
         );
 
         // Vertical scrollbar thumb geometry
-        let total_lines = self.doc.estimated_total_lines().max(1) as f64;
+        let total_lines_u64 = self.doc.estimated_total_lines().max(1);
+        let total_lines = total_lines_u64 as f64;
         let line_h = self.line_height_px();
-        let visible_rows = (content_h / line_h).max(1.0) as f64;
-        let max_scroll = (total_lines - 1.0).max(0.0);
+        let visible_rows_usize = ((content_h / line_h).floor() as usize).max(1);
+        let visible_rows = visible_rows_usize as f64;
+        let max_scroll = max_scroll_lines(total_lines_u64, visible_rows_usize);
+        let need_vbar = max_scroll > 0.0;
         let track_h = (vbar.height - 8.0).max(1.0);
-        let thumb_h = if total_lines <= visible_rows {
-            track_h
+        let thumb_h = if !need_vbar {
+            0.0
         } else {
             ((visible_rows / total_lines) as f32 * track_h).clamp(28.0, track_h)
         };
@@ -452,6 +492,8 @@ impl<'a, Message> VirtualCodeEditor<'a, Message> {
             text_area,
             vbar,
             vthumb,
+            need_vbar,
+            max_scroll_y: max_scroll,
             hbar,
             hthumb,
             need_hbar,
@@ -488,6 +530,8 @@ struct EditorRects {
     text_area: Rectangle,
     vbar: Rectangle,
     vthumb: Rectangle,
+    need_vbar: bool,
+    max_scroll_y: f64,
     hbar: Rectangle,
     hthumb: Rectangle,
     need_hbar: bool,
@@ -1062,7 +1106,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
                     shell.publish((self.on_command)(EditorCommand::Focus));
 
                     // Vertical scrollbar click / thumb drag
-                    if rects.vbar.contains(pos) {
+                    if rects.need_vbar && rects.vbar.contains(pos) {
                         if rects.vthumb.contains(pos) {
                             state.dragging_vbar = true;
                             state.vbar_grab_offset = pos.y - rects.vthumb.y;
@@ -1070,9 +1114,8 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
                             let track_h = (rects.vbar.height - 8.0 - rects.vthumb.height).max(1.0);
                             let frac = ((pos.y - rects.vbar.y - 4.0 - rects.vthumb.height * 0.5) / track_h)
                                 .clamp(0.0, 1.0) as f64;
-                            let max_scroll = self.doc.estimated_total_lines().saturating_sub(1) as f64;
                             shell.publish((self.on_command)(EditorCommand::ScrollToLine(
-                                frac * max_scroll,
+                                frac * rects.max_scroll_y,
                             )));
                             state.dragging_vbar = true;
                             state.vbar_grab_offset = rects.vthumb.height * 0.5;
@@ -1140,6 +1183,30 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
                         shell.capture_event();
                     }
                 }
+                mouse::Event::ButtonPressed(mouse::Button::Right) => {
+                    let Some(pos) = cursor.position() else {
+                        return;
+                    };
+                    if rects.text_area.contains(pos) || rects.gutter.contains(pos) {
+                        state.focus = Some(FocusState::now());
+                        shell.publish((self.on_command)(EditorCommand::Focus));
+                        let byte_offset = state
+                            .hit_test_byte(
+                                pos,
+                                rects.text_area,
+                                scroll_frac,
+                                self.pane.scroll_x_px,
+                                line_h,
+                            )
+                            .unwrap_or(self.pane.cursor_byte);
+                        shell.publish((self.on_command)(EditorCommand::ContextMenu {
+                            x: pos.x,
+                            y: pos.y,
+                            byte_offset,
+                        }));
+                        shell.capture_event();
+                    }
+                }
                 mouse::Event::ButtonReleased(mouse::Button::Left) => {
                     state.dragging_text = false;
                     state.dragging_vbar = false;
@@ -1149,13 +1216,12 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
                     let Some(pos) = cursor.position() else {
                         return;
                     };
-                    if state.dragging_vbar {
+                    if state.dragging_vbar && rects.need_vbar {
                         let track_h = (rects.vbar.height - 8.0 - rects.vthumb.height).max(1.0);
                         let frac = ((pos.y - rects.vbar.y - 4.0 - state.vbar_grab_offset) / track_h)
                             .clamp(0.0, 1.0) as f64;
-                        let max_scroll = self.doc.estimated_total_lines().saturating_sub(1) as f64;
                         shell.publish((self.on_command)(EditorCommand::ScrollToLine(
-                            frac * max_scroll,
+                            frac * rects.max_scroll_y,
                         )));
                         shell.capture_event();
                     } else if state.dragging_hbar && rects.need_hbar {
@@ -1176,7 +1242,6 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
                         ) {
                             shell.publish((self.on_command)(EditorCommand::Drag { byte_offset }));
                         }
-                        // Edge auto-scroll during drag selection
                         if pos.y < rects.text_area.y {
                             shell.publish((self.on_command)(EditorCommand::Scroll {
                                 delta_lines: -2.0,
@@ -1193,16 +1258,40 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
                 }
                 mouse::Event::WheelScrolled { delta } => {
                     if cursor.is_over(bounds) {
-                        let (delta_lines, delta_x_px) = match delta {
+                        // Cmd/Ctrl + Wheel -> Zoom font size in/out
+                        if state.modifiers.command() {
+                            let dy = match delta {
+                                mouse::ScrollDelta::Lines { y, .. } => *y,
+                                mouse::ScrollDelta::Pixels { y, .. } => *y,
+                            };
+                            if dy.abs() > 0.01 {
+                                shell.publish((self.on_command)(EditorCommand::ZoomFont(
+                                    if dy > 0.0 { 1.0 } else { -1.0 },
+                                )));
+                            }
+                            shell.capture_event();
+                            return;
+                        }
+                        let (mut delta_lines, mut delta_x_px) = match delta {
                             mouse::ScrollDelta::Lines { x, y } => (-*y as f64 * 3.0, -*x * 48.0),
                             mouse::ScrollDelta::Pixels { x, y } => {
                                 (-*y as f64 / line_h as f64, -*x)
                             }
                         };
-                        shell.publish((self.on_command)(EditorCommand::Scroll {
-                            delta_lines,
-                            delta_x_px,
-                        }));
+                        // Shift + Vertical Wheel -> Horizontal scroll on standard mice!
+                        if state.modifiers.shift() && delta_x_px.abs() < 0.01 && delta_lines.abs() > 0.0 {
+                            delta_x_px = (delta_lines as f32) * line_h * 1.8;
+                            delta_lines = 0.0;
+                        }
+                        if !rects.need_vbar {
+                            delta_lines = 0.0;
+                        }
+                        if delta_lines.abs() > 0.0 || delta_x_px.abs() > 0.0 {
+                            shell.publish((self.on_command)(EditorCommand::Scroll {
+                                delta_lines,
+                                delta_x_px,
+                            }));
+                        }
                         shell.capture_event();
                     }
                 }
@@ -1322,8 +1411,17 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
                                 shell.capture_event();
                                 return;
                             }
+                            '/' if !shift => {
+                                shell.publish((self.on_command)(EditorCommand::ToggleComment));
+                                shell.capture_event();
+                                return;
+                            }
                             _ => {}
                         }
+                    } else if matches!(key.as_ref(), keyboard::Key::Character("/")) && !shift {
+                        shell.publish((self.on_command)(EditorCommand::ToggleComment));
+                        shell.capture_event();
+                        return;
                     }
                 }
 
@@ -1379,26 +1477,34 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
                         }));
                     }
                     keyboard::Key::Named(key::Named::ArrowUp) => {
-                        let kind = if cfg!(target_os = "macos") && cmd {
-                            MoveKind::DocStart
+                        if alt && !cmd && !ctrl {
+                            shell.publish((self.on_command)(EditorCommand::MoveLines { up: true }));
                         } else {
-                            MoveKind::Up
-                        };
-                        shell.publish((self.on_command)(EditorCommand::Move {
-                            kind,
-                            select: shift,
-                        }));
+                            let kind = if cfg!(target_os = "macos") && cmd {
+                                MoveKind::DocStart
+                            } else {
+                                MoveKind::Up
+                            };
+                            shell.publish((self.on_command)(EditorCommand::Move {
+                                kind,
+                                select: shift,
+                            }));
+                        }
                     }
                     keyboard::Key::Named(key::Named::ArrowDown) => {
-                        let kind = if cfg!(target_os = "macos") && cmd {
-                            MoveKind::DocEnd
+                        if alt && !cmd && !ctrl {
+                            shell.publish((self.on_command)(EditorCommand::MoveLines { up: false }));
                         } else {
-                            MoveKind::Down
-                        };
-                        shell.publish((self.on_command)(EditorCommand::Move {
-                            kind,
-                            select: shift,
-                        }));
+                            let kind = if cfg!(target_os = "macos") && cmd {
+                                MoveKind::DocEnd
+                            } else {
+                                MoveKind::Down
+                            };
+                            shell.publish((self.on_command)(EditorCommand::Move {
+                                kind,
+                                select: shift,
+                            }));
+                        }
                     }
                     keyboard::Key::Named(key::Named::Home) => {
                         let kind = if cmd || ctrl {
@@ -1535,6 +1641,20 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
         let selection = self.pane.selection_range();
         let cursor_byte = self.pane.cursor_byte;
 
+        // Smart Occurrence Highlighting (Notepad++ / VS Code style) when selecting a single-line token
+        let smart_token: Option<String> = if self.search_matches.is_empty() {
+            selected_token_for_smart_highlight(&state.cached_lines, selection)
+        } else {
+            None
+        };
+
+        // Matching Bracket Pair Highlighting (`()`, `[]`, `{}`) around cursor within visible lines
+        let bracket_pair = if self.is_active_pane {
+            find_matching_bracket_in_visible(&state.cached_lines, cursor_byte)
+        } else {
+            None
+        };
+
         // Pre-filter search matches that could overlap the visible byte span (binary search!)
         let vis_byte_start = state
             .cached_lines
@@ -1551,9 +1671,15 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
             .partition_point(|m| m.byte_offset + m.byte_len as u64 <= vis_byte_start);
 
         let mut caret_draw: Option<Rectangle> = None;
+        let indent_guide_color = Color::from_rgba(p.border.r, p.border.g, p.border.b, 0.55);
+        let smart_occ_bg = Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.14);
+        let smart_occ_border = Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.42);
+        let bracket_bg = Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.22);
+        let bracket_border = Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.72);
+        let approx_space_px = (self.font_size * 0.60).max(6.0);
 
-        // 2. Unified per-visible-line pass: Active line + Search highlights + Selection + Text + Gutter!
-        for cl in &state.cached_lines {
+        // 2. Unified per-visible-line pass: Active line + Indent Guides + Occurrences + Brackets + Search + Selection + Text + Gutter!
+        for (cl_idx, cl) in state.cached_lines.iter().enumerate() {
             let draw_y = rects.text_area.y + TEXT_PAD_TOP + cl.base_y - scroll_frac * line_h;
             if draw_y + cl.height < rects.text_area.y || draw_y > rects.text_area.y + rects.text_area.height {
                 continue;
@@ -1599,6 +1725,99 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
                 rects.text_area.x + TEXT_PAD_X - self.pane.scroll_x_px,
                 draw_y,
             );
+
+            // 2a-2. Subtle vertical indent guides on indented lines
+            if !cl.line.text.is_empty() && self.tab_width >= 2 {
+                let mut lead_cols = 0usize;
+                for ch in cl.line.text.chars() {
+                    if ch == ' ' {
+                        lead_cols += 1;
+                    } else if ch == '\t' {
+                        lead_cols += self.tab_width;
+                    } else {
+                        break;
+                    }
+                }
+                let levels = lead_cols / self.tab_width;
+                for lvl in 1..=levels.min(16) {
+                    let gx = text_origin.x + (lvl * self.tab_width) as f32 * approx_space_px;
+                    let guide = Rectangle::new(Point::new(gx, draw_y), Size::new(1.0, cl.height));
+                    if let Some(clipped) = guide.intersection(&rects.text_area) {
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: clipped,
+                                ..Quad::default()
+                            },
+                            Background::Color(indent_guide_color),
+                        );
+                    }
+                }
+            }
+
+            // 2a-3. Smart occurrence highlights (all visible occurrences of currently selected word)
+            if let Some(tok) = &smart_token
+                && !cl.line.text.is_empty()
+            {
+                let mut search_from = 0usize;
+                while let Some(rel) = cl.line.text[search_from..].find(tok.as_str()) {
+                    let s_disp = search_from + rel;
+                    let e_disp = s_disp + tok.len();
+                    let doc_s = cl.line.byte_offset_for_display_byte(s_disp);
+                    let doc_e = cl.line.byte_offset_for_display_byte(e_disp);
+                    let is_primary_sel = selection.is_some_and(|(slo, shi)| slo == doc_s && shi == doc_e);
+                    if !is_primary_sel {
+                        for r in highlight_rects_in_paragraph(&cl.paragraph, s_disp, e_disp, line_h) {
+                            let shifted = Rectangle::new(
+                                Point::new(text_origin.x + r.x, text_origin.y + r.y),
+                                r.size(),
+                            );
+                            if let Some(clipped) = shifted.intersection(&rects.text_area) {
+                                renderer.fill_quad(
+                                    Quad {
+                                        bounds: clipped,
+                                        border: Border {
+                                            color: smart_occ_border,
+                                            width: 1.0,
+                                            radius: 2.0.into(),
+                                        },
+                                        ..Quad::default()
+                                    },
+                                    Background::Color(smart_occ_bg),
+                                );
+                            }
+                        }
+                    }
+                    search_from = e_disp;
+                }
+            }
+
+            // 2a-4. Matching bracket pair highlights on this line
+            if let Some(((l1, b1), (l2, b2))) = bracket_pair {
+                for &(bl, bb) in &[(l1, b1), (l2, b2)] {
+                    if bl == cl_idx && bb < cl.line.text.len() {
+                        for r in highlight_rects_in_paragraph(&cl.paragraph, bb, bb + 1, line_h) {
+                            let shifted = Rectangle::new(
+                                Point::new(text_origin.x + r.x, text_origin.y + r.y),
+                                r.size(),
+                            );
+                            if let Some(clipped) = shifted.intersection(&rects.text_area) {
+                                renderer.fill_quad(
+                                    Quad {
+                                        bounds: clipped,
+                                        border: Border {
+                                            color: bracket_border,
+                                            width: 1.0,
+                                            radius: 2.0.into(),
+                                        },
+                                        ..Quad::default()
+                                    },
+                                    Background::Color(bracket_bg),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
 
             // 2b. Search match highlights on this line
             for (m_idx, m) in self.search_matches.iter().enumerate().skip(first_match_pos) {
@@ -1810,15 +2029,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
             );
         }
 
-        // 4. Draw integrated vertical scrollbar
-        let v_hover = state.dragging_vbar || cursor.is_over(rects.vbar);
-        let v_color = if state.dragging_vbar {
-            p.accent
-        } else if v_hover {
-            Color::from_rgba(p.text_muted.r, p.text_muted.g, p.text_muted.b, 0.72)
-        } else {
-            Color::from_rgba(p.text_muted.r, p.text_muted.g, p.text_muted.b, 0.34)
-        };
+        // 4. Draw integrated vertical scrollbar (only show thumb when file exceeds viewport!)
         renderer.fill_quad(
             Quad {
                 bounds: rects.vbar,
@@ -1826,17 +2037,38 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for VirtualCodeEditor<'_, M
             },
             Background::Color(p.gutter_bg),
         );
-        renderer.fill_quad(
-            Quad {
-                bounds: rects.vthumb,
-                border: Border {
-                    radius: 4.0.into(),
-                    ..Border::default()
+        if rects.need_vbar {
+            let v_hover = state.dragging_vbar || cursor.is_over(rects.vbar);
+            let v_color = if state.dragging_vbar {
+                p.accent
+            } else if v_hover {
+                Color::from_rgba(p.text_muted.r, p.text_muted.g, p.text_muted.b, 0.72)
+            } else {
+                Color::from_rgba(p.text_muted.r, p.text_muted.g, p.text_muted.b, 0.34)
+            };
+            renderer.fill_quad(
+                Quad {
+                    bounds: rects.vthumb,
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Border::default()
+                    },
+                    ..Quad::default()
                 },
-                ..Quad::default()
-            },
-            Background::Color(v_color),
-        );
+                Background::Color(v_color),
+            );
+        }
+
+        // 4b. Subtle 2px top focus indicator bar when in Split View
+        if self.show_pane_focus_bar && self.is_active_pane {
+            renderer.fill_quad(
+                Quad {
+                    bounds: Rectangle::new(bounds.position(), Size::new(bounds.width, 2.0)),
+                    ..Quad::default()
+                },
+                Background::Color(p.accent),
+            );
+        }
 
         // 5. Draw integrated horizontal scrollbar when needed
         if rects.need_hbar {
@@ -1874,6 +2106,107 @@ impl<'a, Message: 'a> From<VirtualCodeEditor<'a, Message>> for Element<'a, Messa
     fn from(editor: VirtualCodeEditor<'a, Message>) -> Self {
         Element::new(editor)
     }
+}
+
+/// Extract a single-line non-whitespace token (2..=96 chars) from the active selection
+/// for Notepad++ / VS Code style Smart Occurrence Highlighting.
+fn selected_token_for_smart_highlight(
+    lines: &[CachedLine],
+    sel: Option<(u64, u64)>,
+) -> Option<String> {
+    let (lo, hi) = sel?;
+    if hi <= lo || hi - lo > 256 {
+        return None;
+    }
+    let cl = lines
+        .iter()
+        .find(|c| lo >= c.line.byte_start && hi <= c.line.byte_end_content)?;
+    let s = cl.line.display_byte_for_doc_byte(lo);
+    let e = cl.line.display_byte_for_doc_byte(hi);
+    if e <= s || !cl.line.text.is_char_boundary(s) || !cl.line.text.is_char_boundary(e) {
+        return None;
+    }
+    let slice = &cl.line.text[s..e];
+    let char_count = slice.chars().count();
+    if !(2..=96).contains(&char_count) || slice.trim().is_empty() {
+        return None;
+    }
+    Some(slice.to_string())
+}
+
+/// Find a matching bracket pair (`()`, `[]`, `{}`) adjacent to `cursor_byte` within visible lines.
+fn find_matching_bracket_in_visible(
+    lines: &[CachedLine],
+    cursor_byte: u64,
+) -> Option<((usize, usize), (usize, usize))> {
+    let cur_l_idx = lines.iter().position(|c| {
+        cursor_byte >= c.line.byte_start && cursor_byte <= c.line.byte_end_content
+    })?;
+    let line_text = lines[cur_l_idx].line.text.as_bytes();
+    let disp_b = lines[cur_l_idx]
+        .line
+        .display_byte_for_doc_byte(cursor_byte)
+        .min(line_text.len());
+
+    // Check char immediately before cursor, then char at cursor
+    let candidates = [disp_b.checked_sub(1), Some(disp_b)];
+    let (anchor_b, ch) = candidates.into_iter().flatten().find_map(|idx| {
+        let b = *line_text.get(idx)?;
+        if matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}') {
+            Some((idx, b))
+        } else {
+            None
+        }
+    })?;
+
+    let (open, close, forward) = match ch {
+        b'(' => (b'(', b')', true),
+        b'[' => (b'[', b']', true),
+        b'{' => (b'{', b'}', true),
+        b')' => (b'(', b')', false),
+        b']' => (b'[', b']', false),
+        b'}' => (b'{', b'}', false),
+        _ => return None,
+    };
+
+    let mut depth = 0i32;
+    if forward {
+        for (li, cl) in lines.iter().enumerate().skip(cur_l_idx) {
+            let bytes = cl.line.text.as_bytes();
+            let start = if li == cur_l_idx { anchor_b } else { 0 };
+            for (bi, &b) in bytes.iter().enumerate().skip(start) {
+                if b == open {
+                    depth += 1;
+                } else if b == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(((cur_l_idx, anchor_b), (li, bi)));
+                    }
+                }
+            }
+        }
+    } else {
+        for li in (0..=cur_l_idx).rev() {
+            let bytes = lines[li].line.text.as_bytes();
+            let end = if li == cur_l_idx {
+                anchor_b + 1
+            } else {
+                bytes.len()
+            };
+            for bi in (0..end).rev() {
+                let b = bytes[bi];
+                if b == close {
+                    depth += 1;
+                } else if b == open {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(((cur_l_idx, anchor_b), (li, bi)));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1941,5 +2274,10 @@ mod tests {
         pane.cursor_byte = off_2;
         pane.ensure_cursor_visible(&doc, 14.0, false);
         assert!(pane.scroll_y_lines <= 1.0);
+
+        // Short files (5 lines in 20-row viewport) MUST NEVER scroll!
+        assert_eq!(max_scroll_lines(5, 20), 0.0);
+        assert_eq!(max_scroll_lines(20, 20), 0.0);
+        assert!(max_scroll_lines(200, 20) > 180.0);
     }
 }

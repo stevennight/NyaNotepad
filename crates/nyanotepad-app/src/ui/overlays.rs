@@ -1,7 +1,7 @@
 use crate::icons;
 use crate::state::{
-    AppState, Message, PendingModal, find_input_id, goto_line_input_id, palette_input_id,
-    palette_scroll_id,
+    AppState, ContextMenuKind, ContextMenuState, Message, PendingModal, find_input_id,
+    goto_line_input_id, palette_input_id, palette_scroll_id,
 };
 use crate::theme::{self, Palette};
 use crate::ui::{h_divider, with_tooltip};
@@ -569,4 +569,80 @@ pub fn confirm_modal<'a>(
         .width(Length::Fixed(480.0))
         .into(),
     }
+}
+
+/// Crisp floating right-click context menu positioned at cursor `(x, y)` with click-outside dismiss.
+pub fn context_menu_overlay<'a>(
+    state: &'a AppState,
+    menu: &'a ContextMenuState,
+    p: Palette,
+) -> Element<'a, Message> {
+    let menu_item = |label: &'static str, shortcut: &'static str, msg: Message| {
+        button(
+            row![
+                text(label).size(12.5).color(p.text_primary),
+                Space::new().width(Fill),
+                text(shortcut).size(11).color(p.text_muted),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .padding([5, 10])
+        .style(theme::ghost_button(p))
+        .on_press(msg)
+    };
+
+    let items: Element<'a, Message> = match menu.kind {
+        ContextMenuKind::Editor { .. } => column![
+            menu_item("复制", "Cmd/Ctrl+C", Message::ContextCopy),
+            menu_item("剪切", "Cmd/Ctrl+X", Message::ContextCut),
+            menu_item("粘贴", "Cmd/Ctrl+V", Message::ContextPasteRequest),
+            h_divider(p),
+            menu_item("撤销", "Cmd/Ctrl+Z", Message::UndoActive),
+            menu_item("重做", "Cmd/Ctrl+Shift+Z", Message::RedoActive),
+            h_divider(p),
+            menu_item("切换行注释", "Cmd/Ctrl+/", Message::ToggleCommentActive),
+            menu_item("复制当前行", "Cmd/Ctrl+Shift+D", Message::DuplicateCurrentLine),
+            menu_item("删除当前行", "Cmd/Ctrl+Shift+K", Message::DeleteCurrentLine),
+            menu_item("上移当前行", "Alt+↑", Message::MoveLinesActive(true)),
+            menu_item("下移当前行", "Alt+↓", Message::MoveLinesActive(false)),
+            h_divider(p),
+            menu_item("查找当前选中词", "Cmd/Ctrl+F", Message::ContextFindSelection),
+            menu_item("与磁盘原文件对比差异", "Cmd/Ctrl+D", Message::CompareActiveWithDisk),
+        ]
+        .spacing(2)
+        .into(),
+        ContextMenuKind::Tab { idx } => {
+            let _ = state.tabs.get(idx);
+            column![
+                menu_item("关闭当前标签", "Cmd/Ctrl+W", Message::RequestCloseTab(idx)),
+            ]
+            .spacing(2)
+            .into()
+        }
+    };
+
+    let card = container(items)
+        .style(theme::card(p.panel_bg, p.border))
+        .padding(6)
+        .width(Length::Fixed(230.0));
+
+    let left_pad = menu.x.clamp(8.0, 960.0);
+    let top_pad = menu.y.clamp(8.0, 420.0);
+
+    let dismiss_layer = mouse_area(container(Space::new()).width(Fill).height(Fill))
+        .on_press(Message::CloseContextMenu)
+        .on_right_press(Message::CloseContextMenu);
+
+    let positioned = container(opaque(card))
+        .padding(iced::Padding {
+            top: top_pad,
+            left: left_pad,
+            right: 0.0,
+            bottom: 0.0,
+        })
+        .width(Fill)
+        .height(Fill);
+
+    stack![dismiss_layer, positioned].into()
 }
