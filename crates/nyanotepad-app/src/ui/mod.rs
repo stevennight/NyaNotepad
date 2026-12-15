@@ -11,7 +11,10 @@ use iced::advanced::renderer::{self, Quad, Renderer as _};
 use iced::advanced::widget::{self, Tree, Widget};
 use iced::advanced::{Clipboard, Shell};
 use iced::time::Duration;
-use iced::widget::{Space, button, center, column, container, row, rule, scrollable, stack, text, tooltip};
+use iced::widget::{
+    Space, button, center, column, container, mouse_area, row, rule, scrollable, stack, text,
+    tooltip,
+};
 use iced::{Alignment, Background, Element, Event, Fill, Length, Rectangle, Size, Theme};
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
@@ -133,11 +136,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .width(Fill)
         .height(Fill);
 
-    // Centered modal overlays (topmost priority: confirm dialog > command palette > settings > goto line > context menu)
+    // Centered modal overlays (topmost priority: confirm > palette > quick open > settings > goto line > context menu)
     if let Some(modal) = &state.pending_modal {
         stack![base, overlays::floating_overlay(overlays::confirm_modal(state, modal, p))].into()
     } else if state.show_command_palette {
         stack![base, overlays::floating_overlay(overlays::command_palette(state, p))].into()
+    } else if state.show_quick_open {
+        stack![base, overlays::floating_overlay(overlays::quick_open_modal(state, p))].into()
     } else if state.show_settings {
         stack![base, overlays::floating_overlay(overlays::settings_panel(state, p))].into()
     } else if state.show_goto_line {
@@ -322,31 +327,47 @@ fn tab_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
         let label = format!("{dirty_dot}{}", tab.title);
         let icon_color = icons::file_type_color(tab.syntax_extension(), p.text_muted);
 
-        let item = container(
-            row![
-                button(
+        let accent_bar = container(Space::new().height(Length::Fixed(2.0)))
+            .width(Fill)
+            .style(theme::flat_surface(if is_active {
+                p.accent
+            } else {
+                iced::Color::TRANSPARENT
+            }));
+
+        let item = mouse_area(
+            container(
+                column![
+                    accent_bar,
                     row![
-                        icons::file(13.0, icon_color),
-                        text(label).size(12.5).wrapping(text::Wrapping::None),
+                        button(
+                            row![
+                                icons::file(13.0, icon_color),
+                                text(label).size(12.5).wrapping(text::Wrapping::None),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([4, 8])
+                        .style(theme::tab_label_button(p, is_active))
+                        .on_press(Message::SelectTab(idx)),
+                        button(center(icons::close(11.0, p.text_muted)))
+                            .width(Length::Fixed(20.0))
+                            .height(Length::Fixed(20.0))
+                            .padding(0)
+                            .style(theme::ghost_button(p))
+                            .on_press(Message::RequestCloseTab(idx)),
                     ]
-                    .spacing(6)
+                    .spacing(2)
                     .align_y(Alignment::Center),
-                )
-                .padding([5, 8])
-                .style(theme::tab_label_button(p, is_active))
-                .on_press(Message::SelectTab(idx)),
-                button(center(icons::close(11.0, p.text_muted)))
-                    .width(Length::Fixed(20.0))
-                    .height(Length::Fixed(20.0))
-                    .padding(0)
-                    .style(theme::ghost_button(p))
-                    .on_press(Message::RequestCloseTab(idx)),
-            ]
-            .spacing(2)
-            .align_y(Alignment::Center),
+                ]
+                .spacing(0),
+            )
+            .style(theme::tab_container(p, is_active))
+            .padding([0, 4]),
         )
-        .style(theme::tab_container(p, is_active))
-        .padding([1, 4]);
+        .on_middle_press(Message::RequestCloseTab(idx))
+        .on_right_press(Message::OpenTabContextMenu(idx));
 
         tabs_row = tabs_row.push(item);
     }

@@ -51,6 +51,8 @@ pub struct AppConfig {
     pub editor_font: EditorFontPreference,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
+    #[serde(default)]
+    pub recent_files: Vec<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -67,6 +69,7 @@ impl Default for AppConfig {
             tab_width: 4,
             editor_font: EditorFontPreference::AutoMonospace,
             sidebar_width: 250.0,
+            recent_files: Vec::new(),
         }
     }
 }

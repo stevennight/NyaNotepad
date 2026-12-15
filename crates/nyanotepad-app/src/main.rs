@@ -23,6 +23,8 @@ fn subscription(state: &AppState) -> Subscription<Message> {
     // IMPORTANT: Never use unfiltered `event::listen()` — always filter out `RedrawRequested`!
     let events = if state.show_command_palette {
         event::listen_with(filter_event_with_palette)
+    } else if state.show_quick_open {
+        event::listen_with(filter_event_with_quick_open)
     } else {
         event::listen_with(filter_event)
     };
@@ -36,24 +38,38 @@ fn subscription(state: &AppState) -> Subscription<Message> {
     Subscription::batch(subs)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModalKeyMode {
+    Normal,
+    CommandPalette,
+    QuickOpen,
+}
+
 fn filter_event(ev: Event, status: event::Status, win_id: window::Id) -> Option<Message> {
-    match ev {
-        Event::Window(window::Event::CloseRequested) => Some(Message::AppCloseRequested(win_id)),
-        Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
-        Event::Window(window::Event::FileHovered(path)) => Some(Message::FileHovered(path)),
-        Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft),
-        Event::Window(window::Event::FileDropped(path)) => Some(Message::OpenPath(path)),
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            key, modifiers, ..
-        }) => map_shortcut(&key, modifiers, false, status, win_id),
-        _ => None,
-    }
+    dispatch_event(ev, status, win_id, ModalKeyMode::Normal)
 }
 
 fn filter_event_with_palette(
     ev: Event,
     status: event::Status,
     win_id: window::Id,
+) -> Option<Message> {
+    dispatch_event(ev, status, win_id, ModalKeyMode::CommandPalette)
+}
+
+fn filter_event_with_quick_open(
+    ev: Event,
+    status: event::Status,
+    win_id: window::Id,
+) -> Option<Message> {
+    dispatch_event(ev, status, win_id, ModalKeyMode::QuickOpen)
+}
+
+fn dispatch_event(
+    ev: Event,
+    status: event::Status,
+    win_id: window::Id,
+    mode: ModalKeyMode,
 ) -> Option<Message> {
     match ev {
         Event::Window(window::Event::CloseRequested) => Some(Message::AppCloseRequested(win_id)),
@@ -63,7 +79,7 @@ fn filter_event_with_palette(
         Event::Window(window::Event::FileDropped(path)) => Some(Message::OpenPath(path)),
         Event::Keyboard(keyboard::Event::KeyPressed {
             key, modifiers, ..
-        }) => map_shortcut(&key, modifiers, true, status, win_id),
+        }) => map_shortcut(&key, modifiers, mode, status, win_id),
         _ => None,
     }
 }
@@ -71,7 +87,7 @@ fn filter_event_with_palette(
 fn map_shortcut(
     key: &Key,
     modifiers: Modifiers,
-    palette_open: bool,
+    mode: ModalKeyMode,
     status: event::Status,
     win_id: window::Id,
 ) -> Option<Message> {
@@ -87,14 +103,34 @@ fn map_shortcut(
                 Some(Message::FindNextMatch)
             }
         }
-        Key::Named(keyboard::key::Named::ArrowDown) if palette_open && !cmd => {
+        Key::Named(keyboard::key::Named::Tab) if modifiers.control() && !cmd => {
+            if modifiers.shift() {
+                Some(Message::CycleTab(-1))
+            } else {
+                Some(Message::CycleTab(1))
+            }
+        }
+        Key::Named(keyboard::key::Named::ArrowDown) if mode == ModalKeyMode::CommandPalette && !cmd => {
             Some(Message::CommandPaletteMove(1))
         }
-        Key::Named(keyboard::key::Named::ArrowUp) if palette_open && !cmd => {
+        Key::Named(keyboard::key::Named::ArrowUp) if mode == ModalKeyMode::CommandPalette && !cmd => {
             Some(Message::CommandPaletteMove(-1))
         }
-        Key::Named(keyboard::key::Named::Enter) if palette_open && !cmd && !captured => {
+        Key::Named(keyboard::key::Named::Enter)
+            if mode == ModalKeyMode::CommandPalette && !cmd && !captured =>
+        {
             Some(Message::CommandPaletteExecuteSelected)
+        }
+        Key::Named(keyboard::key::Named::ArrowDown) if mode == ModalKeyMode::QuickOpen && !cmd => {
+            Some(Message::QuickOpenMove(1))
+        }
+        Key::Named(keyboard::key::Named::ArrowUp) if mode == ModalKeyMode::QuickOpen && !cmd => {
+            Some(Message::QuickOpenMove(-1))
+        }
+        Key::Named(keyboard::key::Named::Enter)
+            if mode == ModalKeyMode::QuickOpen && !cmd && !captured =>
+        {
+            Some(Message::QuickOpenExecuteSelected)
         }
         Key::Character(c) if cmd => {
             let lower = c.to_ascii_lowercase();
@@ -103,6 +139,9 @@ fn map_shortcut(
                     "p" => Some(Message::ToggleCommandPalette),
                     "s" => Some(Message::SaveAsActive),
                     "f" => Some(Message::OpenFolderSearch),
+                    "t" => Some(Message::ReopenClosedTab),
+                    "[" | "{" => Some(Message::CycleTab(-1)),
+                    "]" | "}" => Some(Message::CycleTab(1)),
                     "d" if !captured => Some(Message::DuplicateCurrentLine),
                     "k" if !captured => Some(Message::DeleteCurrentLine),
                     "z" if !captured => Some(Message::RedoActive),
@@ -111,6 +150,7 @@ fn map_shortcut(
             } else {
                 match lower.as_str() {
                     "q" => Some(Message::AppCloseRequested(win_id)),
+                    "p" => Some(Message::ToggleQuickOpen),
                     "n" => Some(Message::NewTab),
                     "o" => Some(Message::OpenFileDialog),
                     "s" => Some(Message::SaveActive),
@@ -122,6 +162,7 @@ fn map_shortcut(
                     "d" => Some(Message::CompareActiveWithDisk),
                     "\\" => Some(Message::ToggleSplitView),
                     "," => Some(Message::ToggleSettings),
+                    "/" if !captured => Some(Message::ToggleCommentActive),
                     "z" if !captured => Some(Message::UndoActive),
                     "y" if !captured => Some(Message::RedoActive),
                     "=" | "+" => Some(Message::AdjustFontSize(1.0)),

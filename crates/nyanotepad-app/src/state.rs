@@ -68,6 +68,14 @@ pub fn folder_search_input_id() -> Id {
     Id::new("sidebar_folder_search_input")
 }
 
+pub fn quick_open_input_id() -> Id {
+    Id::new("quick_open_modal_input")
+}
+
+pub fn quick_open_scroll_id() -> Id {
+    Id::new("quick_open_modal_scroll")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneTarget {
     Primary,
@@ -212,8 +220,22 @@ pub struct DiffViewState {
 }
 
 #[derive(Debug, Clone)]
+pub enum QuickOpenTarget {
+    OpenTab(usize),
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct QuickOpenItem {
+    pub title: String,
+    pub subtitle: String,
+    pub badge: &'static str,
+    pub target: QuickOpenTarget,
+}
+
+#[derive(Debug, Clone)]
 pub enum ContextMenuKind {
-    Editor { target: PaneTarget },
+    Editor,
     Tab { idx: usize },
 }
 
@@ -234,8 +256,15 @@ pub enum PendingModal {
 pub enum Message {
     NewTab,
     SelectTab(usize),
+    CycleTab(i32),
+    ReopenClosedTab,
     RequestCloseTab(usize),
     RequestCloseActiveTab,
+    CloseOtherTabs(usize),
+    CloseSavedTabs,
+    CopyTabPath(usize),
+    OpenTabInSplit(usize),
+    OpenTabContextMenu(usize),
     ConfirmCloseSave,
     ConfirmCloseDiscard,
     CancelModal,
@@ -293,7 +322,7 @@ pub enum Message {
     ToggleFindCase,
     ToggleFindRegex,
     ToggleFindWholeWord,
-    RunFindInActive,
+    FindSubmit,
     FindCompleted {
         job_id: u64,
         jump_to_first: bool,
@@ -372,12 +401,17 @@ pub enum Message {
     TogglePromptOnExit,
     ToggleAutoReloadClean,
 
-    // Command Palette
+    // Command Palette & Quick Open
     ToggleCommandPalette,
     CommandQueryChanged(String),
     CommandPaletteMove(i32),
     CommandPaletteExecuteSelected,
     ExecuteCommand(CommandId),
+    ToggleQuickOpen,
+    QuickOpenQueryChanged(String),
+    QuickOpenMove(i32),
+    QuickOpenExecuteSelected,
+    QuickOpenActivate(QuickOpenTarget),
     DismissOverlays,
 
     // Lifecycle
@@ -391,10 +425,13 @@ pub enum CommandId {
     NewTab,
     OpenFile,
     OpenFolder,
+    QuickOpen,
+    ReopenClosedTab,
     Save,
     SaveAs,
     Undo,
     Redo,
+    ToggleComment,
     Find,
     Replace,
     GotoLine,
@@ -442,10 +479,13 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: CommandId::NewTab, label: "新建标签页 (New Tab)", shortcut: "Cmd/Ctrl+N" },
     CommandSpec { id: CommandId::OpenFile, label: "打开文件 (Open File)", shortcut: "Cmd/Ctrl+O" },
     CommandSpec { id: CommandId::OpenFolder, label: "打开文件夹工作区 (Open Folder)", shortcut: "" },
+    CommandSpec { id: CommandId::QuickOpen, label: "快速打开文件 / 最近文件 (Quick Open)", shortcut: "Cmd/Ctrl+P" },
+    CommandSpec { id: CommandId::ReopenClosedTab, label: "恢复刚关闭的标签页 (Reopen Closed Tab)", shortcut: "Cmd/Ctrl+Shift+T" },
     CommandSpec { id: CommandId::Save, label: "保存当前文件 (Save)", shortcut: "Cmd/Ctrl+S" },
     CommandSpec { id: CommandId::SaveAs, label: "另存为 (Save As)", shortcut: "Cmd/Ctrl+Shift+S" },
     CommandSpec { id: CommandId::Undo, label: "撤销 (Undo)", shortcut: "Cmd/Ctrl+Z" },
     CommandSpec { id: CommandId::Redo, label: "重做 (Redo)", shortcut: "Cmd/Ctrl+Shift+Z" },
+    CommandSpec { id: CommandId::ToggleComment, label: "切换当前行/选区注释 (Toggle Comment)", shortcut: "Cmd/Ctrl+/" },
     CommandSpec { id: CommandId::Find, label: "查找 (Find in File)", shortcut: "Cmd/Ctrl+F" },
     CommandSpec { id: CommandId::Replace, label: "查找并替换 (Find & Replace)", shortcut: "Cmd/Ctrl+H" },
     CommandSpec { id: CommandId::GotoLine, label: "跳转到指定行号 (Go to Line)", shortcut: "Cmd/Ctrl+G" },
@@ -519,6 +559,8 @@ pub struct AppState {
     pub find_matches: Vec<SearchMatch>,
     pub find_current_idx: Option<usize>,
     pub find_truncated: bool,
+    last_find_query: String,
+    last_find_tab_rev: (String, u64),
 
     // Sidebar / Workspace folder state
     pub show_sidebar: bool,
@@ -543,6 +585,10 @@ pub struct AppState {
     pub show_command_palette: bool,
     pub command_query: String,
     pub command_selected_idx: usize,
+    pub show_quick_open: bool,
+    pub quick_open_query: String,
+    pub quick_open_selected_idx: usize,
+    pub closed_tabs_history: Vec<PathBuf>,
     pub pending_modal: Option<PendingModal>,
     pub context_menu: Option<ContextMenuState>,
     pub hovered_file: Option<PathBuf>,
@@ -587,6 +633,8 @@ impl AppState {
             find_matches: Vec::new(),
             find_current_idx: None,
             find_truncated: false,
+            last_find_query: String::new(),
+            last_find_tab_rev: (String::new(), 0),
             show_sidebar: false,
             sidebar_mode: SidebarMode::Files,
             workspace_root: None,
@@ -607,6 +655,10 @@ impl AppState {
             show_command_palette: false,
             command_query: String::new(),
             command_selected_idx: 0,
+            show_quick_open: false,
+            quick_open_query: String::new(),
+            quick_open_selected_idx: 0,
+            closed_tabs_history: Vec::new(),
             pending_modal: None,
             context_menu: None,
             hovered_file: None,
@@ -665,6 +717,97 @@ impl AppState {
             .iter()
             .filter(|cmd| q.is_empty() || cmd.label.to_ascii_lowercase().contains(&q))
             .collect()
+    }
+
+    pub fn filtered_quick_open_items(&self) -> Vec<QuickOpenItem> {
+        let q = self.quick_open_query.trim().to_ascii_lowercase();
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut scored: Vec<(i32, QuickOpenItem)> = Vec::new();
+
+        // 1. Open tabs first
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let subtitle = tab
+                .doc
+                .path()
+                .map(|p| {
+                    seen_paths.insert(p.to_path_buf());
+                    p.display().to_string()
+                })
+                .unwrap_or_else(|| "未保存草稿".into());
+            let hay = format!("{} {}", tab.title, subtitle).to_ascii_lowercase();
+            if let Some(s) = fuzzy_score(&q, &hay) {
+                scored.push((
+                    s + 50,
+                    QuickOpenItem {
+                        title: tab.title.clone(),
+                        subtitle,
+                        badge: "已打开",
+                        target: QuickOpenTarget::OpenTab(idx),
+                    },
+                ));
+            }
+        }
+
+        // 2. Workspace files
+        for entry in &self.workspace_tree {
+            if entry.is_dir || seen_paths.contains(&entry.path) {
+                continue;
+            }
+            seen_paths.insert(entry.path.clone());
+            let rel = self
+                .workspace_root
+                .as_ref()
+                .and_then(|r| entry.path.strip_prefix(r).ok())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| entry.path.display().to_string());
+            let hay = format!("{} {}", entry.name, rel).to_ascii_lowercase();
+            if let Some(s) = fuzzy_score(&q, &hay) {
+                scored.push((
+                    s + 20,
+                    QuickOpenItem {
+                        title: entry.name.clone(),
+                        subtitle: rel,
+                        badge: "工作区",
+                        target: QuickOpenTarget::File(entry.path.clone()),
+                    },
+                ));
+            }
+        }
+
+        // 3. Recent files persisted in AppConfig
+        for path in &self.config.recent_files {
+            if seen_paths.contains(path) || !path.exists() {
+                continue;
+            }
+            seen_paths.insert(path.clone());
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let sub = path.display().to_string();
+            let hay = format!("{name} {sub}").to_ascii_lowercase();
+            if let Some(s) = fuzzy_score(&q, &hay) {
+                scored.push((
+                    s,
+                    QuickOpenItem {
+                        title: name,
+                        subtitle: sub,
+                        badge: "最近",
+                        target: QuickOpenTarget::File(path.clone()),
+                    },
+                ));
+            }
+        }
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+        scored.into_iter().take(60).map(|(_, it)| it).collect()
+    }
+
+    fn record_recent_file(&mut self, path: PathBuf) {
+        self.config.recent_files.retain(|p| p != &path);
+        self.config.recent_files.insert(0, path);
+        self.config.recent_files.truncate(15);
     }
 
     pub fn any_tail_active(&self) -> bool {
@@ -851,6 +994,7 @@ impl AppState {
                 self.active_pane = PaneTarget::Primary;
                 self.find_matches.clear();
                 self.find_current_idx = None;
+                self.record_recent_file(path);
                 self.refresh_checkpoints();
                 self.refresh_markdown_views();
                 self.status_toast = format!("打开耗时 {open_ms:.2} ms | 已保护 ✓");
@@ -933,6 +1077,13 @@ impl AppState {
             return;
         }
         let mut removed = self.tabs.remove(idx);
+        if let Some(p) = removed.doc.path().map(PathBuf::from) {
+            self.closed_tabs_history.retain(|x| x != &p);
+            self.closed_tabs_history.push(p);
+            if self.closed_tabs_history.len() > 20 {
+                self.closed_tabs_history.remove(0);
+            }
+        }
         removed.clear_wal(&self.paths);
         if self.tabs.is_empty() {
             self.create_untitled_tab();
@@ -1106,6 +1257,8 @@ impl AppState {
         };
 
         // Small files (<= 2 MiB): instant synchronous search (< 1 ms)
+        self.last_find_query = opts.query.clone();
+        self.last_find_tab_rev = (tab.id.clone(), tab.doc.revision());
         if tab.doc.total_bytes() <= ASYNC_SEARCH_THRESHOLD {
             let t0 = Instant::now();
             let res = search_document(&tab.doc, &opts);
@@ -1148,7 +1301,26 @@ impl AppState {
                 self.find_current_idx = if self.find_matches.is_empty() {
                     None
                 } else {
-                    Some(0)
+                    // Pick the first match at or after the active pane's selection/cursor (wrapping to 0)
+                    let cursor_start = self
+                        .tabs
+                        .get(self.focused_tab_index())
+                        .map(|tab| {
+                            let pane = match self.active_pane {
+                                PaneTarget::Primary => &tab.pane,
+                                PaneTarget::Split => &self.split_pane,
+                            };
+                            pane.selection_range()
+                                .map(|(lo, _)| lo)
+                                .unwrap_or(pane.cursor_byte)
+                        })
+                        .unwrap_or(0);
+                    let nearest = self
+                        .find_matches
+                        .iter()
+                        .position(|m| m.byte_offset >= cursor_start)
+                        .unwrap_or(0);
+                    Some(nearest)
                 };
                 let suffix = if self.find_truncated { "+" } else { "" };
                 self.status_toast = format!(
@@ -1157,8 +1329,8 @@ impl AppState {
                     suffix,
                     elapsed_ms
                 );
-                if jump_to_first && self.find_current_idx.is_some() {
-                    let _ = self.update(Message::JumpToSearchMatch(0));
+                if jump_to_first && let Some(idx) = self.find_current_idx {
+                    let _ = self.update(Message::JumpToSearchMatch(idx));
                 }
             }
             Err(e) => {
@@ -1325,7 +1497,7 @@ impl AppState {
             self.context_menu = Some(ContextMenuState {
                 x,
                 y,
-                kind: ContextMenuKind::Editor { target },
+                kind: ContextMenuKind::Editor,
             });
             return;
         }
@@ -2073,6 +2245,7 @@ impl AppState {
                 return operation::focus(primary_editor_id());
             }
             Message::SelectTab(idx) => {
+                self.context_menu = None;
                 if idx < self.tabs.len() {
                     self.active_tab = idx;
                     self.active_pane = PaneTarget::Primary;
@@ -2084,16 +2257,98 @@ impl AppState {
                     return operation::focus(primary_editor_id());
                 }
             }
+            Message::CycleTab(delta) => {
+                let n = self.tabs.len();
+                if n > 1 {
+                    let next = (self.active_tab as i32 + delta).rem_euclid(n as i32) as usize;
+                    return self.update(Message::SelectTab(next));
+                }
+            }
+            Message::ReopenClosedTab => {
+                if let Some(path) = self.closed_tabs_history.pop() {
+                    if path.exists() {
+                        return self.open_path(path);
+                    } else {
+                        self.status_toast = "原文件已不存在，无法恢复".into();
+                    }
+                } else {
+                    self.status_toast = "没有可恢复的最近关闭标签".into();
+                }
+            }
             Message::RequestCloseActiveTab => {
                 return self.update(Message::RequestCloseTab(self.active_tab));
             }
             Message::RequestCloseTab(idx) => {
+                self.context_menu = None;
                 if let Some(tab) = self.tabs.get(idx) {
                     if tab.dirty {
                         self.pending_modal = Some(PendingModal::CloseDirtyTab(idx));
                     } else {
                         self.close_tab_immediately(idx);
                     }
+                }
+            }
+            Message::CloseOtherTabs(keep_idx) => {
+                self.context_menu = None;
+                if keep_idx < self.tabs.len() {
+                    let keep_id = self.tabs[keep_idx].id.clone();
+                    let to_close: Vec<usize> = self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.id != keep_id && !t.dirty)
+                        .map(|(i, _)| i)
+                        .collect();
+                    for idx in to_close.into_iter().rev() {
+                        self.close_tab_immediately(idx);
+                    }
+                    if let Some(pos) = self.tabs.iter().position(|t| t.id == keep_id) {
+                        self.active_tab = pos;
+                    }
+                    self.status_toast = "已关闭其他已保存标签（未保存标签已保留）".into();
+                }
+            }
+            Message::CloseSavedTabs => {
+                self.context_menu = None;
+                let to_close: Vec<usize> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| !t.dirty)
+                    .map(|(i, _)| i)
+                    .collect();
+                for idx in to_close.into_iter().rev() {
+                    self.close_tab_immediately(idx);
+                }
+                self.status_toast = "已关闭所有已保存标签".into();
+            }
+            Message::CopyTabPath(idx) => {
+                self.context_menu = None;
+                if let Some(path) = self.tabs.get(idx).and_then(|t| t.doc.path()) {
+                    let s = path.display().to_string();
+                    self.status_toast = "已复制文件完整路径 ✓".into();
+                    return iced::clipboard::write(s);
+                } else {
+                    self.status_toast = "草稿尚未保存到磁盘".into();
+                }
+            }
+            Message::OpenTabInSplit(idx) => {
+                self.context_menu = None;
+                if idx < self.tabs.len() {
+                    self.show_markdown_preview = false;
+                    self.split_tab = Some(idx);
+                    self.split_pane = self.tabs[idx].pane.clone();
+                }
+            }
+            Message::OpenTabContextMenu(idx) => {
+                if idx < self.tabs.len() {
+                    // Position neatly right beneath the tab bar near the clicked tab
+                    let approx_x = 56.0 + (idx as f32 * 130.0).min(780.0);
+                    self.context_menu = Some(ContextMenuState {
+                        x: approx_x,
+                        y: 38.0,
+                        kind: ContextMenuKind::Tab { idx },
+                    });
                 }
             }
             Message::ConfirmCloseSave => {
@@ -2228,6 +2483,7 @@ impl AppState {
                                     tab.clear_wal(&paths);
                                 }
                                 self.status_toast = format!("已安全保存 ({bytes} B) ✓");
+                                self.record_recent_file(target);
                                 if close_after_save {
                                     self.close_tab_immediately(idx);
                                     return Task::none();
@@ -2378,7 +2634,30 @@ impl AppState {
             Message::OpenFindBar(with_replace) => {
                 self.show_find_bar = true;
                 self.show_replace_row = with_replace;
-                return operation::focus(find_input_id());
+                // Selection-aware Find: pre-fill single-line selection (1..=160 chars) automatically!
+                let tab_idx = self.focused_tab_index();
+                let prefill = self.tabs.get(tab_idx).and_then(|tab| {
+                    let pane = match self.active_pane {
+                        PaneTarget::Primary => &tab.pane,
+                        PaneTarget::Split => &self.split_pane,
+                    };
+                    let (lo, hi) = pane.selection_range()?;
+                    if hi <= lo || hi - lo > 512 {
+                        return None;
+                    }
+                    let (s, _) = tab.doc.read_selection_capped(lo, hi, 512).ok()?;
+                    if !s.contains('\n') && !s.is_empty() && s.chars().count() <= 160 {
+                        Some(s)
+                    } else {
+                        None
+                    }
+                });
+                let mut tasks = vec![operation::focus(find_input_id())];
+                if let Some(sel_query) = prefill {
+                    self.find_query = sel_query;
+                    tasks.push(self.start_find_in_active(false));
+                }
+                return Task::batch(tasks);
             }
             Message::CloseFindBar => {
                 self.search_cancel.store(true, Ordering::Relaxed);
@@ -2424,7 +2703,18 @@ impl AppState {
                     return self.start_find_in_active(false);
                 }
             }
-            Message::RunFindInActive => {
+            Message::FindSubmit => {
+                let cur_sig = self
+                    .tabs
+                    .get(self.focused_tab_index())
+                    .map(|t| (t.id.clone(), t.doc.revision()))
+                    .unwrap_or_default();
+                if !self.find_matches.is_empty()
+                    && self.last_find_query == self.find_query
+                    && self.last_find_tab_rev == cur_sig
+                {
+                    return self.update(Message::FindNextMatch);
+                }
                 return self.start_find_in_active(true);
             }
             Message::FindCompleted {
@@ -2976,6 +3266,10 @@ impl AppState {
             }
             Message::ToggleCommandPalette => {
                 self.show_command_palette = !self.show_command_palette;
+                self.show_quick_open = false;
+                self.show_settings = false;
+                self.show_goto_line = false;
+                self.context_menu = None;
                 self.command_query.clear();
                 self.command_selected_idx = 0;
                 if self.show_command_palette {
@@ -2991,6 +3285,76 @@ impl AppState {
                     ]);
                 } else {
                     return operation::focus(primary_editor_id());
+                }
+            }
+            Message::ToggleQuickOpen => {
+                self.show_quick_open = !self.show_quick_open;
+                self.show_command_palette = false;
+                self.show_settings = false;
+                self.show_goto_line = false;
+                self.context_menu = None;
+                self.quick_open_query.clear();
+                self.quick_open_selected_idx = 0;
+                if self.show_quick_open {
+                    return Task::batch([
+                        operation::focus(quick_open_input_id()),
+                        operation::scroll_to(
+                            quick_open_scroll_id(),
+                            scrollable::AbsoluteOffset {
+                                x: None,
+                                y: Some(0.0),
+                            },
+                        ),
+                    ]);
+                } else {
+                    return operation::focus(primary_editor_id());
+                }
+            }
+            Message::QuickOpenQueryChanged(q) => {
+                self.quick_open_query = q;
+                self.quick_open_selected_idx = 0;
+                return operation::scroll_to(
+                    quick_open_scroll_id(),
+                    scrollable::AbsoluteOffset {
+                        x: None,
+                        y: Some(0.0),
+                    },
+                );
+            }
+            Message::QuickOpenMove(delta) => {
+                if self.show_quick_open {
+                    let count = self.filtered_quick_open_items().len();
+                    if count > 0 {
+                        let cur = self.quick_open_selected_idx as i32;
+                        self.quick_open_selected_idx =
+                            (cur + delta).rem_euclid(count as i32) as usize;
+                        let target_y =
+                            ((self.quick_open_selected_idx as f32 * 40.0) - 120.0).max(0.0);
+                        return operation::scroll_to(
+                            quick_open_scroll_id(),
+                            scrollable::AbsoluteOffset {
+                                x: None,
+                                y: Some(target_y),
+                            },
+                        );
+                    }
+                }
+            }
+            Message::QuickOpenExecuteSelected => {
+                if self.show_quick_open {
+                    let items = self.filtered_quick_open_items();
+                    if let Some(it) = items.get(self.quick_open_selected_idx) {
+                        let target = it.target.clone();
+                        return self.update(Message::QuickOpenActivate(target));
+                    }
+                }
+            }
+            Message::QuickOpenActivate(target) => {
+                self.show_quick_open = false;
+                self.quick_open_query.clear();
+                match target {
+                    QuickOpenTarget::OpenTab(idx) => return self.update(Message::SelectTab(idx)),
+                    QuickOpenTarget::File(path) => return self.open_path(path),
                 }
             }
             Message::CommandQueryChanged(q) => {
@@ -3039,10 +3403,13 @@ impl AppState {
                     CommandId::NewTab => Message::NewTab,
                     CommandId::OpenFile => Message::OpenFileDialog,
                     CommandId::OpenFolder => Message::OpenFolderDialog,
+                    CommandId::QuickOpen => Message::ToggleQuickOpen,
+                    CommandId::ReopenClosedTab => Message::ReopenClosedTab,
                     CommandId::Save => Message::SaveActive,
                     CommandId::SaveAs => Message::SaveAsActive,
                     CommandId::Undo => Message::UndoActive,
                     CommandId::Redo => Message::RedoActive,
+                    CommandId::ToggleComment => Message::ToggleCommentActive,
                     CommandId::Find => Message::OpenFindBar(false),
                     CommandId::Replace => Message::OpenFindBar(true),
                     CommandId::GotoLine => Message::OpenGotoLine,
@@ -3092,6 +3459,8 @@ impl AppState {
                     self.pending_modal = None;
                 } else if self.show_command_palette {
                     self.show_command_palette = false;
+                } else if self.show_quick_open {
+                    self.show_quick_open = false;
                 } else if self.show_settings {
                     self.show_settings = false;
                 } else if self.show_goto_line {
@@ -3135,6 +3504,37 @@ impl AppState {
         }
         Task::none()
     }
+}
+
+/// Fast fuzzy scoring for Quick Open (`Cmd/Ctrl+P`): exact substring > boundary subsequence > scattered subsequence.
+fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(10);
+    }
+    if let Some(pos) = haystack.find(query) {
+        return Some(200 - (pos as i32).min(120));
+    }
+    let mut score = 0i32;
+    let mut h_iter = haystack.chars().enumerate();
+    let mut prev_match: Option<usize> = None;
+    for qc in query.chars() {
+        let mut found = None;
+        for (idx, hc) in h_iter.by_ref() {
+            if hc == qc {
+                found = Some(idx);
+                break;
+            }
+        }
+        let idx = found?;
+        score += 10;
+        if let Some(pm) = prev_match
+            && idx == pm + 1
+        {
+            score += 8;
+        }
+        prev_match = Some(idx);
+    }
+    Some(score)
 }
 
 #[cfg(test)]
@@ -3335,6 +3735,26 @@ mod tests {
         assert_eq!(app.config.sidebar_width, 520.0);
         let _ = app.update(Message::ResizeSidebar(50.0));
         assert_eq!(app.config.sidebar_width, 170.0);
+
+        // Fuzzy Quick Open + Selection-Aware Find + Enter advances to match #2
+        assert!(fuzzy_score("edw", "editor_widget.rs").is_some());
+        assert!(fuzzy_score("xyz", "editor_widget.rs").is_none());
+        let _ = app.update(Message::EditorCmd(PaneTarget::Primary, EditorCommand::Focus));
+        let _ = app.update(Message::EditorCmd(PaneTarget::Primary, EditorCommand::SelectAll));
+        let _ = app.update(Message::EditorCmd(
+            PaneTarget::Primary,
+            EditorCommand::InsertText("alpha beta alpha gamma alpha".into()),
+        ));
+        // Select "alpha" (0..5) and open Find bar -> must auto-fill "alpha" and find 3 matches!
+        app.tabs[0].pane.anchor_byte = Some(0);
+        app.tabs[0].pane.cursor_byte = 5;
+        let _ = app.update(Message::OpenFindBar(false));
+        assert_eq!(app.find_query, "alpha");
+        assert_eq!(app.find_matches.len(), 3);
+        assert_eq!(app.find_current_idx, Some(0));
+        // Pressing Enter (`FindSubmit`) advances to match #2 instead of resetting to #1!
+        let _ = app.update(Message::FindSubmit);
+        assert_eq!(app.find_current_idx, Some(1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

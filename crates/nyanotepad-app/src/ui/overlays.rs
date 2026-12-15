@@ -1,7 +1,8 @@
 use crate::icons;
 use crate::state::{
     AppState, ContextMenuKind, ContextMenuState, Message, PendingModal, find_input_id,
-    goto_line_input_id, palette_input_id, palette_scroll_id,
+    goto_line_input_id, palette_input_id, palette_scroll_id, quick_open_input_id,
+    quick_open_scroll_id,
 };
 use crate::theme::{self, Palette};
 use crate::ui::{h_divider, with_tooltip};
@@ -68,10 +69,10 @@ pub fn find_replace_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
     };
 
     let find_row = row![
-        text_input("查找内容（Enter 搜索）...", &state.find_query)
+        text_input("查找内容（Enter 下一个匹配）...", &state.find_query)
             .id(find_input_id())
             .on_input(Message::FindQueryChanged)
-            .on_submit(Message::RunFindInActive)
+            .on_submit(Message::FindSubmit)
             .style(theme::custom_input(p))
             .width(Length::Fixed(260.0))
             .size(12.5)
@@ -291,6 +292,90 @@ pub fn command_palette(state: &AppState, p: Palette) -> Element<'_, Message> {
     .style(theme::card(p.panel_bg, p.border))
     .padding(16)
     .width(Length::Fixed(620.0))
+    .into()
+}
+
+pub fn quick_open_modal(state: &AppState, p: Palette) -> Element<'_, Message> {
+    let items = state.filtered_quick_open_items();
+    let mut list = column![].spacing(2);
+
+    if items.is_empty() {
+        list = list.push(
+            container(
+                text("未找到匹配文件（可先打开工作区文件夹，或输入关键词过滤已开/最近文件）")
+                    .size(12)
+                    .color(p.text_muted),
+            )
+            .padding(12),
+        );
+    } else {
+        for (idx, item) in items.into_iter().enumerate() {
+            let selected = idx == state.quick_open_selected_idx;
+            let row_content = row![
+                column![
+                    text(item.title)
+                        .size(13)
+                        .color(if selected { p.accent } else { p.text_primary }),
+                    text(item.subtitle)
+                        .size(11)
+                        .color(p.text_muted)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(1)
+                .width(Fill),
+                container(text(item.badge).size(10.5).color(if selected {
+                    p.accent
+                } else {
+                    p.text_muted
+                }))
+                .style(theme::surface(p.editor_bg, p.border, 1.0))
+                .padding([2, 6]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            list = list.push(
+                button(row_content)
+                    .width(Fill)
+                    .padding([6, 10])
+                    .style(theme::rail_button(p, selected))
+                    .on_press(Message::QuickOpenActivate(item.target)),
+            );
+        }
+    }
+
+    container(
+        column![
+            row![
+                text("快速打开文件（↑/↓ 选择 · Enter 打开）")
+                    .size(12.5)
+                    .color(p.accent),
+                Space::new().width(Fill),
+                button(text("Esc").size(11.5).color(p.text_muted))
+                    .padding([2, 8])
+                    .style(theme::ghost_button(p))
+                    .on_press(Message::DismissOverlays),
+            ]
+            .align_y(Alignment::Center),
+            text_input(
+                "输入文件名模糊搜索（支持首字母跳跃匹配，如 edw → editor_widget.rs）...",
+                &state.quick_open_query,
+            )
+            .id(quick_open_input_id())
+            .on_input(Message::QuickOpenQueryChanged)
+            .on_submit(Message::QuickOpenExecuteSelected)
+            .style(theme::custom_input(p))
+            .padding(9),
+            scrollable(list)
+                .id(quick_open_scroll_id())
+                .style(theme::custom_scrollable(p))
+                .height(Length::Fixed(320.0)),
+        ]
+        .spacing(10),
+    )
+    .style(theme::card(p.panel_bg, p.border))
+    .padding(16)
+    .width(Length::Fixed(640.0))
     .into()
 }
 
@@ -593,7 +678,7 @@ pub fn context_menu_overlay<'a>(
     };
 
     let items: Element<'a, Message> = match menu.kind {
-        ContextMenuKind::Editor { .. } => column![
+        ContextMenuKind::Editor => column![
             menu_item("复制", "Cmd/Ctrl+C", Message::ContextCopy),
             menu_item("剪切", "Cmd/Ctrl+X", Message::ContextCut),
             menu_item("粘贴", "Cmd/Ctrl+V", Message::ContextPasteRequest),
@@ -613,12 +698,22 @@ pub fn context_menu_overlay<'a>(
         .spacing(2)
         .into(),
         ContextMenuKind::Tab { idx } => {
-            let _ = state.tabs.get(idx);
-            column![
+            let has_path = state.tabs.get(idx).and_then(|t| t.doc.path()).is_some();
+            let mut col = column![
                 menu_item("关闭当前标签", "Cmd/Ctrl+W", Message::RequestCloseTab(idx)),
+                menu_item("关闭其他已保存标签", "", Message::CloseOtherTabs(idx)),
+                menu_item("关闭所有已保存标签", "", Message::CloseSavedTabs),
+                h_divider(p),
+                menu_item("在右侧分屏中打开", "", Message::OpenTabInSplit(idx)),
+                menu_item("恢复刚关闭的标签", "Cmd/Ctrl+Shift+T", Message::ReopenClosedTab),
             ]
-            .spacing(2)
-            .into()
+            .spacing(2);
+            if has_path {
+                col = col
+                    .push(h_divider(p))
+                    .push(menu_item("复制文件完整路径", "", Message::CopyTabPath(idx)));
+            }
+            col.into()
         }
     };
 
