@@ -885,6 +885,10 @@ impl AppState {
                 dirty: tab.dirty,
                 scroll_ratio,
                 draft_file: tab.draft_file.clone(),
+                wal_file: None,
+                cursor_byte: 0,
+                top_line: 0,
+                scroll_x: 0.0,
             });
         }
 

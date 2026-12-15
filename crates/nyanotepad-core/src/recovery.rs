@@ -51,6 +51,7 @@ pub struct WalReplayReport {
     pub frames_applied: usize,
     pub truncated_tail_ignored: bool,
     pub fingerprint_matched: Option<bool>,
+    pub clean_after_replay: bool,
 }
 
 /// Append-only crash recovery journal with explicit format magic, version, and per-frame CRC32.
@@ -127,6 +128,13 @@ impl WalWriter {
                 self.append_frame(FrameType::DeleteRange, &payload)
             }
         }
+    }
+
+    pub fn append_ops(&mut self, ops: &[EditOp]) -> Result<()> {
+        for op in ops {
+            self.append_edit(op)?;
+        }
+        Ok(())
     }
 
     pub fn append_undo(&mut self) -> Result<()> {
@@ -255,6 +263,7 @@ pub fn replay_wal(
     let mut pos = header_end + 4;
     let mut frames_applied = 0usize;
     let mut truncated_tail_ignored = false;
+    let mut clean_after_replay = true;
 
     while pos < raw.len() {
         if pos + 4 > raw.len() {
@@ -294,6 +303,7 @@ pub fn replay_wal(
                 }
                 let offset = u64::from_le_bytes(payload[0..8].try_into().unwrap());
                 buffer.insert_bytes(offset, &payload[8..])?;
+                clean_after_replay = false;
             }
             FrameType::DeleteRange => {
                 if payload.len() < 16 {
@@ -303,14 +313,20 @@ pub fn replay_wal(
                 let offset = u64::from_le_bytes(payload[0..8].try_into().unwrap());
                 let len = u64::from_le_bytes(payload[8..16].try_into().unwrap());
                 buffer.delete_range(offset, len)?;
+                clean_after_replay = false;
             }
             FrameType::Undo => {
                 buffer.undo()?;
+                clean_after_replay = !buffer.is_dirty();
             }
             FrameType::Redo => {
                 buffer.redo()?;
+                clean_after_replay = !buffer.is_dirty();
             }
-            FrameType::SetEncoding | FrameType::SetLineEnding | FrameType::CleanSaveMarker => {
+            FrameType::CleanSaveMarker => {
+                clean_after_replay = true;
+            }
+            FrameType::SetEncoding | FrameType::SetLineEnding => {
                 let _ = (TextEncoding::Utf8, LineEnding::Lf);
             }
         }
@@ -319,10 +335,15 @@ pub fn replay_wal(
         pos += frame_total;
     }
 
+    if clean_after_replay {
+        buffer.set_dirty(false);
+    }
+
     Ok(WalReplayReport {
         header,
         frames_applied,
         truncated_tail_ignored,
         fingerprint_matched,
+        clean_after_replay,
     })
 }

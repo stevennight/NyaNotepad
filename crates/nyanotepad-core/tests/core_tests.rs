@@ -213,6 +213,10 @@ fn session_snapshot_and_draft_roundtrip() {
             dirty: true,
             scroll_ratio: 0.0,
             draft_file: Some("tab_1.draft".into()),
+            wal_file: None,
+            cursor_byte: 0,
+            top_line: 0,
+            scroll_x: 0.0,
         }],
     };
     snap.save(&paths).unwrap();
@@ -467,4 +471,187 @@ fn editable_sliding_window_commits_without_touching_surrounding_bytes() {
     assert!(saved.starts_with("line-0001: original payload\n"));
     assert!(saved.contains("EDITED_WINDOW"));
     assert!(saved.ends_with("line-0500: original payload\n"));
+}
+
+#[test]
+fn virtual_viewport_reads_exact_lines_across_edits_and_trailing_newline() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vp.txt");
+    // > 600 KiB to exercise background LineIndex installation + piece splitting
+    let mut raw = String::new();
+    for i in 1..=12_000 {
+        raw.push_str(&format!("row-{i:05}: 0123456789abcdef0123456789abcdef0123456789\n"));
+    }
+    std::fs::write(&path, raw.as_bytes()).unwrap();
+
+    let mut doc = Document::open(&path).unwrap();
+    assert!(!doc.is_indexed());
+    doc.build_full_line_index().unwrap();
+    assert!(doc.is_indexed());
+    assert_eq!(doc.total_lines_exact(), Some(12_001));
+
+    // Edit line 5000 by inserting 2 extra lines -> total lines must become 12_003 immediately!
+    let (off_5000, _, exact) = doc.byte_offset_of_line_fast(4999).unwrap();
+    assert!(exact);
+    let (new_cur, ops) = doc
+        .apply_text_edit(off_5000, off_5000, "INSERT_A\nINSERT_B\n", off_5000, None)
+        .unwrap();
+    assert!(!ops.is_empty());
+    assert_eq!(doc.total_lines_exact(), Some(12_003));
+
+    let vp = doc.read_viewport_from_line(4999, 4, 4096).unwrap();
+    assert_eq!(vp.len(), 4);
+    assert_eq!(vp[0].line_index, 4999);
+    assert_eq!(vp[0].text, "INSERT_A");
+    assert_eq!(vp[1].text, "INSERT_B");
+    assert!(vp[2].text.starts_with("row-05000:"));
+
+    let (line_at_cur, col_at_cur, is_ex) = doc.line_and_col_at_byte(new_cur).unwrap();
+    assert!(is_ex);
+    assert_eq!(line_at_cur, 5001);
+    assert_eq!(col_at_cur, 0);
+
+    // Trailing empty line at EOF
+    let tail = doc.read_viewport_from_line(12_002, 5, 4096).unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].line_index, 12_002);
+    assert_eq!(tail[0].text, "");
+}
+
+#[test]
+fn utf16le_bom_viewport_line_navigation_and_search() {
+    use nyanotepad_core::search::{SearchOptions, search_document};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("utf16le.txt");
+    let mut bytes = vec![0xFFu8, 0xFEu8];
+    for u in "第一行 alpha\r\n第二行 target\r\n第三行".encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut doc = Document::open(&path).unwrap();
+    assert_eq!(doc.encoding(), TextEncoding::Utf16Le);
+    assert_eq!(doc.line_ending(), LineEnding::CrLf);
+    assert_eq!(doc.content_start_byte(), 2);
+
+    let vp = doc.read_viewport_from_line(0, 10, 4096).unwrap();
+    assert_eq!(vp.len(), 3);
+    assert_eq!(vp[0].text, "第一行 alpha");
+    assert_eq!(vp[1].text, "第二行 target");
+    assert_eq!(vp[2].text, "第三行");
+
+    let rep = search_document(
+        &doc,
+        &SearchOptions {
+            query: "target".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.matches.len(), 1);
+    assert_eq!(rep.matches[0].line_number, 2);
+
+    // Edit at start of line 2 (UTF-16 aligned) and preserve BOM
+    let m = &rep.matches[0];
+    doc.apply_text_edit(m.byte_offset, m.byte_offset + m.byte_len as u64, "命中", m.byte_offset, None)
+        .unwrap();
+    let vp2 = doc.read_viewport_from_line(1, 1, 4096).unwrap();
+    assert_eq!(vp2[0].text, "第二行 命中");
+    assert_eq!(doc.content_start_byte(), 2);
+}
+
+#[test]
+fn compound_undo_coalescing_restores_clean_state_and_cursor() {
+    let mut doc = Document::new_untitled();
+    assert!(!doc.is_dirty());
+
+    // Simulate typing "abc" within the same coalesce bucket (key = 42)
+    let (c1, _) = doc.apply_text_edit(0, 0, "a", 0, Some(42)).unwrap();
+    let (c2, _) = doc.apply_text_edit(c1, c1, "b", c1, Some(42)).unwrap();
+    let (c3, _) = doc.apply_text_edit(c2, c2, "c", c2, Some(42)).unwrap();
+    assert_eq!(c3, 3);
+    assert!(doc.is_dirty());
+    assert_eq!(doc.buffer().undo_depth(), 1);
+
+    // One undo removes all 3 coalesced chars and restores dirty = false!
+    let (restored_cur, inv_ops) = doc.undo_with_cursor().unwrap().unwrap();
+    assert_eq!(restored_cur, 0);
+    assert_eq!(inv_ops.len(), 1);
+    assert_eq!(doc.total_bytes(), 0);
+    assert!(!doc.is_dirty());
+
+    // Redo brings "abc" back
+    let (redo_cur, _) = doc.redo_with_cursor().unwrap().unwrap();
+    assert_eq!(redo_cur, 3);
+    assert!(doc.is_dirty());
+    assert_eq!(doc.read_all_for_display(1024).unwrap().unwrap(), "abc");
+}
+
+#[test]
+fn streaming_replace_all_and_indent_range_are_single_undo_steps() {
+    use nyanotepad_core::search::{SearchOptions, replace_all_in_document};
+
+    let mut doc = Document::new_untitled();
+    doc.apply_text_edit(0, 0, "foo one\nfoo two\nbar three", 0, None)
+        .unwrap();
+    doc.buffer_mut().set_dirty(false);
+
+    let (count, ops) = replace_all_in_document(
+        &mut doc,
+        &SearchOptions {
+            query: "foo".into(),
+            ..Default::default()
+        },
+        "baz",
+    )
+    .unwrap();
+    assert_eq!(count, 2);
+    assert!(!ops.is_empty());
+    assert_eq!(
+        doc.read_all_for_display(1024).unwrap().unwrap(),
+        "baz one\nbaz two\nbar three"
+    );
+
+    // Single undo restores both replacements
+    doc.undo_with_cursor().unwrap().unwrap();
+    assert_eq!(
+        doc.read_all_for_display(1024).unwrap().unwrap(),
+        "foo one\nfoo two\nbar three"
+    );
+
+    // Multi-line indent + unindent
+    let (_, _, _) = doc.indent_range(0, 12, 12, "    ", false).unwrap();
+    assert_eq!(
+        doc.read_all_for_display(1024).unwrap().unwrap(),
+        "    foo one\n    foo two\nbar three"
+    );
+    let (_, _, _) = doc.indent_range(0, 18, 18, "    ", true).unwrap();
+    assert_eq!(
+        doc.read_all_for_display(1024).unwrap().unwrap(),
+        "foo one\nfoo two\nbar three"
+    );
+}
+
+#[test]
+fn two_phase_async_save_via_snapshot_commits_atomically() {
+    use nyanotepad_core::io::write_snapshot_to_temp;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("async_save.txt");
+    std::fs::write(&path, b"hello\nworld\n").unwrap();
+
+    let mut doc = Document::open(&path).unwrap();
+    doc.apply_text_edit(0, 5, "HELLO", 0, None).unwrap();
+
+    let snap = doc.snapshot();
+    let (tmp_path, written) = write_snapshot_to_temp(&snap, &path).unwrap();
+    assert_eq!(written, 12);
+    doc.commit_async_save(&tmp_path, path.clone()).unwrap();
+
+    assert!(!doc.is_dirty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"HELLO\nworld\n");
+    // Undo STILL works after two-phase atomic save!
+    doc.undo_with_cursor().unwrap().unwrap();
+    assert_eq!(doc.read_all_for_display(1024).unwrap().unwrap(), "hello\nworld\n");
 }

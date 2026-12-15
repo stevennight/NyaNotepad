@@ -15,6 +15,25 @@ pub enum ThemePreference {
     Light,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EditorFontPreference {
+    #[default]
+    AutoMonospace,
+    SystemSans,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_tab_width() -> usize {
+    4
+}
+
+fn default_sidebar_width() -> f32 {
+    250.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub format_version: u32,
@@ -24,6 +43,14 @@ pub struct AppConfig {
     pub auto_reload_clean_tabs: bool,
     pub prompt_on_exit_dirty: bool,
     pub font_size: f32,
+    #[serde(default = "default_true")]
+    pub use_spaces_for_tab: bool,
+    #[serde(default = "default_tab_width")]
+    pub tab_width: usize,
+    #[serde(default)]
+    pub editor_font: EditorFontPreference,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
 }
 
 impl Default for AppConfig {
@@ -36,6 +63,10 @@ impl Default for AppConfig {
             auto_reload_clean_tabs: true,
             prompt_on_exit_dirty: false, // Notepad++ seamless session by default
             font_size: 14.0,
+            use_spaces_for_tab: true,
+            tab_width: 4,
+            editor_font: EditorFontPreference::AutoMonospace,
+            sidebar_width: 250.0,
         }
     }
 }
@@ -65,9 +96,20 @@ pub struct SessionTabRecord {
     pub encoding: TextEncoding,
     pub line_ending: LineEnding,
     pub dirty: bool,
+    #[serde(default)]
     pub scroll_ratio: f64,
-    /// Relative filename inside `<DataDir>/wal/` storing draft or unsaved overlay content.
+    /// Legacy full draft overlay filename inside `<DataDir>/wal/`.
+    #[serde(default)]
     pub draft_file: Option<String>,
+    /// Incremental CRC32 WAL filename inside `<DataDir>/wal/` (works for both small & multi-GB files!).
+    #[serde(default)]
+    pub wal_file: Option<String>,
+    #[serde(default)]
+    pub cursor_byte: u64,
+    #[serde(default)]
+    pub top_line: u64,
+    #[serde(default)]
+    pub scroll_x: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
