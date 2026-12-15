@@ -733,3 +733,261 @@ fn search_preview_is_single_line_utf8_safe_and_centers_far_matches() {
     assert_eq!(rep.matches[0].line_number, 1);
     assert_eq!(rep.matches[1].line_number, 2);
 }
+
+#[test]
+fn large_file_disk_diff_detects_unsaved_inserts_deletes_and_edits_via_piece_table() {
+    use nyanotepad_core::diff::{
+        ChunkDiffKind, DiffLineKind, LargeDiffStrategy, diff_disk_with_snapshot,
+    };
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("big_log.txt");
+
+    // Build ~1 MiB of numbered UTF-8/CJK lines
+    let mut content = String::with_capacity(1_100_000);
+    for i in 1..=25_000 {
+        content.push_str(&format!("line-{i:06} 日志记录内容 payload_{i:06}\n"));
+    }
+    std::fs::write(&path, &content).unwrap();
+
+    let mut doc = Document::open(&path).unwrap();
+    let disk = PagedFileSource::open(&path).unwrap();
+
+    // 1. Untouched file must report zero differences via PieceTableDirtyRegions fast path
+    let clean = diff_disk_with_snapshot(&disk, &doc.snapshot(), false, None).unwrap();
+    assert_eq!(clean.strategy, LargeDiffStrategy::PieceTableDirtyRegions);
+    assert!(!clean.external_disk_changed);
+    assert!(!clean.in_place_external_warning);
+    assert!(clean.changed_ranges.is_empty());
+    assert_eq!(clean.identical_chunks, clean.total_chunks);
+
+    // 2. Apply three unsaved edits at beginning (insertion shifting all offsets),
+    //    middle (deletion), and near end (replacement)
+    let off_near_end = content.find("line-024000").unwrap() as u64;
+    let end_line_len = "line-024000 日志记录内容 payload_024000".len() as u64;
+    doc.apply_text_edit(
+        off_near_end,
+        off_near_end + end_line_len,
+        "line-024000 MODIFIED_BY_USER",
+        off_near_end,
+        None,
+    )
+    .unwrap();
+
+    let off_mid = content.find("line-012000").unwrap() as u64;
+    let mid_line_len = "line-012000 日志记录内容 payload_012000\n".len() as u64;
+    doc.apply_text_edit(off_mid, off_mid + mid_line_len, "", off_mid, None)
+        .unwrap();
+
+    let off_start = content.find("line-000010").unwrap() as u64;
+    doc.apply_text_edit(off_start, off_start, "INSERTED_NEW_LINE\n", off_start, None)
+        .unwrap();
+
+    let report = diff_disk_with_snapshot(&disk, &doc.snapshot(), false, None).unwrap();
+    assert_eq!(report.strategy, LargeDiffStrategy::PieceTableDirtyRegions);
+    assert!(!report.external_disk_changed);
+    assert_eq!(
+        report.changed_ranges.len(),
+        3,
+        "Offset-shifting insertion must NOT smear into a single whole-file diff"
+    );
+    assert!(report.identical_chunks < report.total_chunks);
+    assert!(report.identical_chunks + 6 >= report.total_chunks);
+
+    // Hunk 0: pure insertion
+    assert_eq!(report.changed_ranges[0].kind, ChunkDiffKind::OnlyInRight);
+    let p0 = report.changed_ranges[0].preview.as_ref().unwrap();
+    assert!(
+        p0.lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Added && l.text == "INSERTED_NEW_LINE")
+    );
+
+    // Hunk 1: pure deletion
+    assert_eq!(report.changed_ranges[1].kind, ChunkDiffKind::OnlyInLeft);
+    let p1 = report.changed_ranges[1].preview.as_ref().unwrap();
+    assert!(
+        p1.lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Removed && l.text.contains("line-012000"))
+    );
+
+    // Hunk 2: modification
+    assert_eq!(report.changed_ranges[2].kind, ChunkDiffKind::Modified);
+    let p2 = report.changed_ranges[2].preview.as_ref().unwrap();
+    assert!(
+        p2.lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Removed && l.text.contains("payload_024000"))
+    );
+    assert!(
+        p2.lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Added && l.text.contains("MODIFIED_BY_USER"))
+    );
+
+    // 3. Undo all edits back to disk bytes -> zero differences again
+    while doc.undo_with_cursor().unwrap().is_some() {}
+    let reverted = diff_disk_with_snapshot(&disk, &doc.snapshot(), false, None).unwrap();
+    assert!(reverted.changed_ranges.is_empty());
+}
+
+#[test]
+fn large_file_disk_diff_handles_external_atomic_replace_and_in_place_overwrite() {
+    use nyanotepad_core::diff::{DiffLineKind, LargeDiffStrategy, diff_disk_with_snapshot};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("external_conflict.log");
+
+    // Build ~800 KiB of unique lines so middle spans exceed LOCALIZED_MID_LIMIT (256 KiB)
+    let mut content = String::with_capacity(900_000);
+    for i in 1..=20_000 {
+        content.push_str(&format!("entry-{i:06}: steady_payload_value_{i:06}\n"));
+    }
+    std::fs::write(&path, &content).unwrap();
+
+    // Case A: External ATOMIC REPLACE (new inode via rename) + unsaved user edit at another offset
+    {
+        let mut doc = Document::open(&path).unwrap();
+        let off_user = content.find("entry-000500").unwrap() as u64;
+        doc.apply_text_edit(
+            off_user,
+            off_user,
+            "LOCAL_USER_INSERTION\n",
+            off_user,
+            None,
+        )
+        .unwrap();
+
+        let ext_content = content.replace(
+            "entry-018000: steady_payload_value_018000",
+            "entry-018000: EXTERNAL_ATOMIC_UPDATE_18000",
+        );
+        let tmp_path = dir.path().join("external_conflict.tmp");
+        std::fs::write(&tmp_path, &ext_content).unwrap();
+        std::fs::rename(&tmp_path, &path).unwrap();
+
+        let disk = PagedFileSource::open(&path).unwrap();
+        let rep = diff_disk_with_snapshot(&disk, &doc.snapshot(), true, None).unwrap();
+        assert_eq!(rep.strategy, LargeDiffStrategy::StreamingChunked);
+        assert!(rep.external_disk_changed);
+        #[cfg(unix)]
+        assert!(
+            !rep.in_place_external_warning,
+            "Atomic rename creates a new inode so original handle retains pre-change bytes"
+        );
+        assert_eq!(
+            rep.changed_ranges.len(),
+            2,
+            "Anchored resync must separate local user edit and far external edit into 2 hunks"
+        );
+        let p0 = rep.changed_ranges[0].preview.as_ref().unwrap();
+        assert!(
+            p0.lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Added && l.text == "LOCAL_USER_INSERTION")
+        );
+        let p1 = rep.changed_ranges[1].preview.as_ref().unwrap();
+        assert!(
+            p1.lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Removed && l.text.contains("EXTERNAL_ATOMIC_UPDATE_18000"))
+        );
+    }
+
+    // Case B: External IN-PLACE OVERWRITE (same inode) + unsaved user edit
+    {
+        std::fs::write(&path, &content).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        let off_user = content.find("entry-000100").unwrap() as u64;
+        doc.apply_text_edit(off_user, off_user, "IN_EDITOR_UNSAVED\n", off_user, None)
+            .unwrap();
+
+        // Overwrite bytes in-place without replacing the inode
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        f.write_all(b"EXTERNAL_APPENDED_TAIL\n").unwrap();
+        f.sync_all().unwrap();
+
+        let disk = PagedFileSource::open(&path).unwrap();
+        let rep = diff_disk_with_snapshot(&disk, &doc.snapshot(), true, None).unwrap();
+        assert!(rep.external_disk_changed);
+        assert!(rep.in_place_external_warning);
+        assert!(
+            rep.changed_ranges.len() >= 2,
+            "Must detect both in-editor unsaved edit and externally appended tail"
+        );
+        let has_user_edit = rep.changed_ranges.iter().any(|r| {
+            r.preview.as_ref().is_some_and(|p| {
+                p.lines
+                    .iter()
+                    .any(|l| l.kind == DiffLineKind::Added && l.text == "IN_EDITOR_UNSAVED")
+            })
+        });
+        assert!(has_user_edit, "Unsaved in-editor edit must still appear in diff");
+    }
+}
+
+#[test]
+fn large_snapshot_diff_handles_unsaved_split_utf16_and_super_long_single_line() {
+    use nyanotepad_core::diff::{DiffLineKind, diff_large_snapshots};
+    use nyanotepad_core::encoding::TextEncoding;
+
+    // 1. UTF-16LE BOM buffer with CJK edits (unsaved snapshots, no disk file required)
+    let mut left_doc = Document::new_untitled();
+    left_doc.set_encoding(TextEncoding::Utf16Le);
+    let mut raw_u16 = vec![0xFFu8, 0xFEu8];
+    let mut base_text = String::new();
+    for i in 1..=2000 {
+        base_text.push_str(&format!("中文记录行_{i:04}\r\n"));
+    }
+    raw_u16.extend_from_slice(&TextEncoding::Utf16Le.encode_checked(&base_text).unwrap());
+    let dir = tempdir().unwrap();
+    let u16_path = dir.path().join("utf16.txt");
+    std::fs::write(&u16_path, &raw_u16).unwrap();
+
+    let left_doc = Document::open(&u16_path).unwrap();
+    let mut right_doc = Document::open(&u16_path).unwrap();
+    let (off_line_1000, _, _) = right_doc.byte_offset_of_line_fast(999).unwrap();
+    right_doc
+        .apply_text_edit(off_line_1000, off_line_1000, "新增UTF16内容\r\n", off_line_1000, None)
+        .unwrap();
+
+    let rep = diff_large_snapshots(&left_doc.snapshot(), &right_doc.snapshot(), None).unwrap();
+    assert_eq!(rep.changed_ranges.len(), 1);
+    let preview = rep.changed_ranges[0].preview.as_ref().unwrap();
+    assert!(
+        preview
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Added && l.text == "新增UTF16内容")
+    );
+
+    // 2. Super-long single line (~200 KiB, zero newlines) with 1 localized edit in the middle
+    let single_path = dir.path().join("minified.json");
+    let mut single_line = "a".repeat(200_000);
+    single_line.replace_range(100_000..100_006, "TARGET");
+    std::fs::write(&single_path, &single_line).unwrap();
+
+    let mut single_doc = Document::open(&single_path).unwrap();
+    single_doc
+        .apply_text_edit(100_000, 100_006, "EDITED", 100_000, None)
+        .unwrap();
+    let disk = PagedFileSource::open(&single_path).unwrap();
+    let rep_single = nyanotepad_core::diff::diff_disk_with_snapshot(
+        &disk,
+        &single_doc.snapshot(),
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep_single.changed_ranges.len(), 1);
+    let p_single = rep_single.changed_ranges[0].preview.as_ref().unwrap();
+    assert_eq!(p_single.removed_count, 1);
+    assert_eq!(p_single.added_count, 1);
+    // Bounded snippet around the edit (not 200 KiB!)
+    for line in &p_single.lines {
+        assert!(line.text.len() < 4096);
+    }
+}

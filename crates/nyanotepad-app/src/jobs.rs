@@ -1,5 +1,6 @@
 use iced::Task;
 use nyanotepad_core::buffer::BufferSnapshot;
+use nyanotepad_core::diff::{LargeFileDiffReport, diff_disk_with_snapshot, diff_large_snapshots};
 use nyanotepad_core::encoding::TextEncoding;
 use nyanotepad_core::index::LineIndex;
 use nyanotepad_core::io::write_snapshot_to_temp;
@@ -144,6 +145,44 @@ pub fn write_save_temp_async<M: Send + 'static>(
     spawn_blocking_task(
         move || write_snapshot_to_temp(&snapshot, &target).map_err(|e| e.to_string()),
         map,
+    )
+}
+
+pub fn diff_disk_with_snapshot_async<M: Send + 'static>(
+    disk_path: PathBuf,
+    snapshot: BufferSnapshot,
+    external_hint: bool,
+    cancel: Arc<AtomicBool>,
+    map: impl FnOnce(f64, Result<LargeFileDiffReport, String>) -> M + Send + 'static,
+) -> Task<M> {
+    spawn_blocking_task(
+        move || {
+            let t0 = Instant::now();
+            let res = PagedFileSource::open(&disk_path)
+                .map_err(|e| format!("无法读取磁盘文件: {e}"))
+                .and_then(|disk| {
+                    diff_disk_with_snapshot(&disk, &snapshot, external_hint, Some(&cancel))
+                        .map_err(|e| e.to_string())
+                });
+            (t0.elapsed().as_secs_f64() * 1000.0, res)
+        },
+        move |(ms, res)| map(ms, res),
+    )
+}
+
+pub fn diff_large_snapshots_async<M: Send + 'static>(
+    left: BufferSnapshot,
+    right: BufferSnapshot,
+    cancel: Arc<AtomicBool>,
+    map: impl FnOnce(f64, Result<LargeFileDiffReport, String>) -> M + Send + 'static,
+) -> Task<M> {
+    spawn_blocking_task(
+        move || {
+            let t0 = Instant::now();
+            let res = diff_large_snapshots(&left, &right, Some(&cancel)).map_err(|e| e.to_string());
+            (t0.elapsed().as_secs_f64() * 1000.0, res)
+        },
+        move |(ms, res)| map(ms, res),
     )
 }
 

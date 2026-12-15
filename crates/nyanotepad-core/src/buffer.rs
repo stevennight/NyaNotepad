@@ -71,6 +71,76 @@ impl BufferSnapshot {
         self.original.as_ref()
     }
 
+    pub fn pieces(&self) -> &[Piece] {
+        &self.pieces
+    }
+
+    /// Read bytes from a specific piece without polluting the viewport LRU page cache.
+    /// Returns the number of bytes actually read (may be shorter than `dst.len()` if the
+    /// backing original file was externally truncated in-place).
+    pub fn read_piece_uncached(
+        &self,
+        piece_idx: usize,
+        local_offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let Some(piece) = self.pieces.get(piece_idx) else {
+            return Ok(0);
+        };
+        if dst.is_empty() || local_offset >= piece.len {
+            return Ok(0);
+        }
+        let take = ((piece.len - local_offset) as usize).min(dst.len());
+        match piece.source {
+            PieceSource::Original => {
+                let src = self
+                    .original
+                    .as_ref()
+                    .ok_or(CoreError::TruncatedOrModified {
+                        offset: piece.offset + local_offset,
+                    })?;
+                src.read_uncached_at(piece.offset + local_offset, &mut dst[..take])
+            }
+            PieceSource::Append => {
+                let start = (piece.offset + local_offset) as usize;
+                dst[..take].copy_from_slice(&self.append[start..start + take]);
+                Ok(take)
+            }
+        }
+    }
+
+    /// Read a byte range directly without touching the viewport LRU cache (ideal for
+    /// background streaming diff). Stops cleanly on short reads if an underlying file
+    /// was truncated externally.
+    pub fn read_uncached_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        if dst.is_empty() || offset >= self.total_bytes {
+            return Ok(0);
+        }
+        let max_len = ((self.total_bytes - offset) as usize).min(dst.len());
+        let mut remaining = max_len;
+        let mut dst_pos = 0usize;
+        let mut cur_doc_off = 0u64;
+
+        for (idx, piece) in self.pieces.iter().enumerate() {
+            let piece_end = cur_doc_off + piece.len;
+            if piece_end <= offset {
+                cur_doc_off = piece_end;
+                continue;
+            }
+            let local_start = offset.saturating_sub(cur_doc_off);
+            let avail_in_piece = (piece.len - local_start) as usize;
+            let take = avail_in_piece.min(remaining);
+            let n = self.read_piece_uncached(idx, local_start, &mut dst[dst_pos..dst_pos + take])?;
+            dst_pos += n;
+            remaining -= n;
+            cur_doc_off = piece_end;
+            if n < take || remaining == 0 {
+                break;
+            }
+        }
+        Ok(dst_pos)
+    }
+
     pub fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
         if offset > self.total_bytes {
             return Err(CoreError::OutOfBounds {

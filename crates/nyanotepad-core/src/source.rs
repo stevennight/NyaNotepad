@@ -196,7 +196,32 @@ impl PagedFileSource {
             *guard = Some(open_shared_readonly(&self.path)?);
         }
         let file = guard.as_ref().unwrap();
-        read_at_platform(file, offset, &mut dst[..max_read])
+        read_at_full(file, offset, &mut dst[..max_read])
+    }
+
+    /// Returns true if both `PagedFileSource` instances refer to the same underlying OS file
+    /// (same `(dev, ino)` on Unix, or same path when handles are unavailable / on Windows).
+    /// Useful for distinguishing external in-place overwrites from atomic rename replacements.
+    pub fn shares_underlying_file(&self, other: &PagedFileSource) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta_a = {
+                let guard = self.file.lock().unwrap();
+                guard.as_ref().and_then(|f| f.metadata().ok())
+            };
+            let meta_b = {
+                let guard = other.file.lock().unwrap();
+                guard.as_ref().and_then(|f| f.metadata().ok())
+            };
+            if let (Some(a), Some(b)) = (meta_a, meta_b) {
+                return a.dev() == b.dev() && a.ino() == b.ino();
+            }
+        }
+        self.path == other.path
     }
 
     fn get_or_load_page(&self, page_idx: u64) -> Result<Arc<[u8]>> {

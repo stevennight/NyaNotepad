@@ -9,9 +9,7 @@ use nyanotepad_core::buffer::EditOp;
 use nyanotepad_core::checkpoint::{
     CheckpointEntry, create_checkpoint, document_key, list_checkpoints, load_checkpoint_bytes,
 };
-use nyanotepad_core::diff::{
-    LargeFileDiffReport, TextDiffReport, diff_large_files_chunked, diff_lines,
-};
+use nyanotepad_core::diff::{LargeFileDiffReport, TextDiffReport, diff_lines};
 use nyanotepad_core::encoding::{LineEnding, TextEncoding};
 use nyanotepad_core::index::LineIndex;
 use nyanotepad_core::markdown::{
@@ -27,7 +25,6 @@ use nyanotepad_core::session::{
     AppConfig, EditorFontPreference, SessionSnapshot, SessionTabRecord, ThemePreference,
     read_draft_file, remove_draft_file,
 };
-use nyanotepad_core::source::PagedFileSource;
 use nyanotepad_core::text_tools::{TextTransform, apply_transform};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -202,8 +199,18 @@ pub enum SidebarMode {
     Outline,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffJumpSide {
+    None,
+    /// Jump target tab to `range.right_start..range.right_end` (Disk vs Current Edit).
+    RightInTarget,
+    /// Jump target tab to `range.left_start..range.left_end` (Active vs Split).
+    LeftInTarget,
+}
+
 #[derive(Debug, Clone)]
 pub enum DiffPayload {
+    Loading { detail: String },
     Text(TextDiffReport),
     LargeChunk(LargeFileDiffReport),
 }
@@ -217,6 +224,9 @@ pub struct DiffViewState {
     pub context_only: bool,
     pub raw_left: Option<String>,
     pub raw_right: Option<String>,
+    pub jump_side: DiffJumpSide,
+    pub target_tab_id: Option<String>,
+    pub elapsed_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -365,6 +375,21 @@ pub enum Message {
     // Diff, Checkpoints, Tail
     CompareActiveWithDisk,
     CompareActiveWithSplit,
+    LargeDiffCompleted {
+        job_id: u64,
+        target_tab_id: Option<String>,
+        secondary_tab_id: Option<String>,
+        title: String,
+        left_label: String,
+        right_label: String,
+        jump_side: DiffJumpSide,
+        elapsed_ms: f64,
+        result: Result<LargeFileDiffReport, String>,
+    },
+    JumpToDiffByte {
+        byte_offset: u64,
+        byte_len: usize,
+    },
     ToggleDiffContextOnly,
     CloseDiffView,
     OpenHistorySidebar,
@@ -552,6 +577,8 @@ pub struct AppState {
     search_cancel: Arc<AtomicBool>,
     folder_search_job_id: u64,
     folder_search_cancel: Arc<AtomicBool>,
+    diff_job_id: u64,
+    diff_cancel: Arc<AtomicBool>,
 
     // Find & Replace state
     pub show_find_bar: bool,
@@ -630,6 +657,8 @@ impl AppState {
             search_cancel: Arc::new(AtomicBool::new(false)),
             folder_search_job_id: 0,
             folder_search_cancel: Arc::new(AtomicBool::new(false)),
+            diff_job_id: 0,
+            diff_cancel: Arc::new(AtomicBool::new(false)),
             show_find_bar: false,
             show_replace_row: false,
             find_query: String::new(),
@@ -2110,96 +2139,166 @@ impl AppState {
         }
     }
 
-    fn open_diff_active_with_disk(&mut self) {
+    fn cancel_in_flight_diff(&mut self) {
+        self.diff_cancel.store(true, Ordering::Relaxed);
+        self.diff_cancel = Arc::new(AtomicBool::new(false));
+    }
+
+    fn close_diff_view(&mut self) {
+        self.cancel_in_flight_diff();
+        self.diff_view = None;
+    }
+
+    fn open_diff_active_with_disk(&mut self) -> Task<Message> {
         let Some(tab) = self.active_tab() else {
-            return;
+            return Task::none();
         };
-        let Some(path) = tab.doc.path() else {
+        let Some(path) = tab.doc.path().map(|p| p.to_path_buf()) else {
             self.status_toast = "未命名草稿尚未保存到磁盘，无法与磁盘对比".into();
-            return;
+            return Task::none();
         };
 
-        if tab.is_large_file() {
-            let Ok(disk_src) = PagedFileSource::open(path) else {
-                self.status_toast = "无法读取磁盘文件进行分块对比".into();
-                return;
-            };
-            let Some(orig) = tab.doc.buffer().original_source() else {
-                return;
-            };
-            match diff_large_files_chunked(orig, &disk_src) {
-                Ok(report) => {
-                    self.diff_view = Some(DiffViewState {
-                        title: format!("大文件分块哈希对比：{} (打开时基准 vs 磁盘最新)", tab.title),
-                        left_label: "打开时基准".into(),
-                        right_label: "磁盘最新".into(),
-                        payload: DiffPayload::LargeChunk(report),
-                        context_only: true,
-                        raw_left: None,
-                        raw_right: None,
-                    });
-                }
-                Err(e) => self.status_toast = format!("大文件对比失败: {e}"),
-            }
-            return;
+        let disk_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let needs_large_diff = tab.is_large_file() || disk_len > FULL_TEXT_TOOL_LIMIT as u64;
+
+        if needs_large_diff {
+            let snapshot = tab.doc.snapshot();
+            let external_hint = tab.external_change_pending;
+            let tab_id = tab.id.clone();
+            let title = format!("大文件差异对比：{}（磁盘文件 vs 当前编辑）", tab.title);
+            let left_label = "磁盘文件".to_string();
+            let right_label = "当前编辑".to_string();
+
+            self.cancel_in_flight_diff();
+            self.diff_job_id = self.diff_job_id.wrapping_add(1);
+            let job_id = self.diff_job_id;
+            let cancel = self.diff_cancel.clone();
+
+            self.diff_view = Some(DiffViewState {
+                title: title.clone(),
+                left_label: left_label.clone(),
+                right_label: right_label.clone(),
+                payload: DiffPayload::Loading {
+                    detail: "正在后台比对磁盘文件与当前编辑内容…".into(),
+                },
+                context_only: true,
+                raw_left: None,
+                raw_right: None,
+                jump_side: DiffJumpSide::RightInTarget,
+                target_tab_id: Some(tab_id.clone()),
+                elapsed_ms: None,
+            });
+
+            return jobs::diff_disk_with_snapshot_async(
+                path,
+                snapshot,
+                external_hint,
+                cancel,
+                move |elapsed_ms, result| Message::LargeDiffCompleted {
+                    job_id,
+                    target_tab_id: Some(tab_id),
+                    secondary_tab_id: None,
+                    title,
+                    left_label,
+                    right_label,
+                    jump_side: DiffJumpSide::RightInTarget,
+                    elapsed_ms,
+                    result,
+                },
+            );
         }
 
-        let Ok(disk_doc) = Document::open(path) else {
-            self.status_toast = "读取磁盘版本失败".into();
-            return;
-        };
-        let disk_text = disk_doc
-            .read_all_for_display(FULL_TEXT_TOOL_LIMIT)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
         let mem_text = tab
             .doc
             .read_all_for_display(FULL_TEXT_TOOL_LIMIT)
             .ok()
             .flatten()
             .unwrap_or_default();
+        let tab_id = tab.id.clone();
+        let tab_title = tab.title.clone();
+
+        self.cancel_in_flight_diff();
+        let Ok(disk_doc) = Document::open(&path) else {
+            self.status_toast = "读取磁盘版本失败".into();
+            return Task::none();
+        };
+        let disk_text = disk_doc
+            .read_all_for_display(FULL_TEXT_TOOL_LIMIT)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let report = diff_lines(&disk_text, &mem_text, true, 3);
         self.diff_view = Some(DiffViewState {
-            title: format!("差异对比：{}（磁盘版 vs 当前编辑）", tab.title),
+            title: format!("差异对比：{}（磁盘版 vs 当前编辑）", tab_title),
             left_label: "磁盘文件".into(),
             right_label: "当前编辑".into(),
             payload: DiffPayload::Text(report),
             context_only: true,
             raw_left: Some(disk_text),
             raw_right: Some(mem_text),
+            jump_side: DiffJumpSide::None,
+            target_tab_id: Some(tab_id),
+            elapsed_ms: None,
         });
+        Task::none()
     }
 
-    fn open_diff_active_with_split(&mut self) {
+    fn open_diff_active_with_split(&mut self) -> Task<Message> {
         let Some(split_idx) = self.split_tab else {
             self.status_toast = "请先开启左右分屏（Cmd/Ctrl+\\）再对比两个标签".into();
-            return;
+            return Task::none();
         };
         let (Some(left_tab), Some(right_tab)) =
             (self.tabs.get(self.active_tab), self.tabs.get(split_idx))
         else {
-            return;
+            return Task::none();
         };
 
         if left_tab.is_large_file() || right_tab.is_large_file() {
-            if let (Some(lp), Some(rp)) = (left_tab.doc.path(), right_tab.doc.path())
-                && let (Ok(ls), Ok(rs)) = (PagedFileSource::open(lp), PagedFileSource::open(rp))
-                && let Ok(report) = diff_large_files_chunked(&ls, &rs)
-            {
-                self.diff_view = Some(DiffViewState {
-                    title: format!("大文件分块哈希对比：{} vs {}", left_tab.title, right_tab.title),
-                    left_label: left_tab.title.clone(),
-                    right_label: right_tab.title.clone(),
-                    payload: DiffPayload::LargeChunk(report),
-                    context_only: true,
-                    raw_left: None,
-                    raw_right: None,
-                });
-                return;
-            }
-            self.status_toast = "无法对未落盘的超大文件执行分块对比".into();
-            return;
+            let left_snap = left_tab.doc.snapshot();
+            let right_snap = right_tab.doc.snapshot();
+            let left_id = left_tab.id.clone();
+            let right_id = right_tab.id.clone();
+            let title = format!("大文件标签对比：{} vs {}", left_tab.title, right_tab.title);
+            let left_label = left_tab.title.clone();
+            let right_label = right_tab.title.clone();
+
+            self.cancel_in_flight_diff();
+            self.diff_job_id = self.diff_job_id.wrapping_add(1);
+            let job_id = self.diff_job_id;
+            let cancel = self.diff_cancel.clone();
+
+            self.diff_view = Some(DiffViewState {
+                title: title.clone(),
+                left_label: left_label.clone(),
+                right_label: right_label.clone(),
+                payload: DiffPayload::Loading {
+                    detail: "正在后台流式比对两个标签页的当前编辑内容…".into(),
+                },
+                context_only: true,
+                raw_left: None,
+                raw_right: None,
+                jump_side: DiffJumpSide::LeftInTarget,
+                target_tab_id: Some(left_id.clone()),
+                elapsed_ms: None,
+            });
+
+            return jobs::diff_large_snapshots_async(
+                left_snap,
+                right_snap,
+                cancel,
+                move |elapsed_ms, result| Message::LargeDiffCompleted {
+                    job_id,
+                    target_tab_id: Some(left_id),
+                    secondary_tab_id: Some(right_id),
+                    title,
+                    left_label,
+                    right_label,
+                    jump_side: DiffJumpSide::LeftInTarget,
+                    elapsed_ms,
+                    result,
+                },
+            );
         }
 
         let left_text = left_tab
@@ -2214,16 +2313,25 @@ impl AppState {
             .ok()
             .flatten()
             .unwrap_or_default();
+        let left_id = left_tab.id.clone();
+        let left_title = left_tab.title.clone();
+        let right_title = right_tab.title.clone();
+
+        self.cancel_in_flight_diff();
         let report = diff_lines(&left_text, &right_text, true, 3);
         self.diff_view = Some(DiffViewState {
-            title: format!("标签对比：{} vs {}", left_tab.title, right_tab.title),
-            left_label: left_tab.title.clone(),
-            right_label: right_tab.title.clone(),
+            title: format!("标签对比：{} vs {}", left_title, right_title),
+            left_label: left_title,
+            right_label: right_title,
             payload: DiffPayload::Text(report),
             context_only: true,
             raw_left: Some(left_text),
             raw_right: Some(right_text),
+            jump_side: DiffJumpSide::None,
+            target_tab_id: Some(left_id),
+            elapsed_ms: None,
         });
+        Task::none()
     }
 
     fn probe_external_changes_bg(&mut self) -> Task<Message> {
@@ -2942,10 +3050,138 @@ impl AppState {
                 self.apply_text_tool(tool);
             }
             Message::CompareActiveWithDisk => {
-                self.open_diff_active_with_disk();
+                return self.open_diff_active_with_disk();
             }
             Message::CompareActiveWithSplit => {
-                self.open_diff_active_with_split();
+                return self.open_diff_active_with_split();
+            }
+            Message::LargeDiffCompleted {
+                job_id,
+                target_tab_id,
+                secondary_tab_id,
+                title,
+                left_label,
+                right_label,
+                jump_side,
+                elapsed_ms,
+                result,
+            } => {
+                if job_id != self.diff_job_id || self.diff_view.is_none() {
+                    return Task::none();
+                }
+                match result {
+                    Ok(mut report) => {
+                        // Enrich hunk previews with exact 1-based line numbers when LineIndex is ready.
+                        match jump_side {
+                            DiffJumpSide::RightInTarget => {
+                                if let Some(tid) = target_tab_id.as_deref()
+                                    && let Some(tab) = self.tabs.iter().find(|t| t.id == tid)
+                                {
+                                    let orig_opt = tab.doc.buffer().original_source();
+                                    let idx_ready = tab.doc.line_index().is_complete();
+                                    for r in &mut report.changed_ranges {
+                                        if r.preview.is_none() {
+                                            continue;
+                                        }
+                                        if let Ok((line_0, _, true)) =
+                                            tab.doc.line_and_col_at_byte(r.right_preview_start)
+                                        {
+                                            r.right_start_line = Some(line_0 + 1);
+                                        }
+                                        if !report.external_disk_changed
+                                            && idx_ready
+                                            && let Some(orig) = orig_opt
+                                            && let Ok((line_0, _)) = tab
+                                                .doc
+                                                .line_index()
+                                                .line_at_byte_in_source(orig, r.left_preview_start)
+                                        {
+                                            r.left_start_line = Some(line_0 + 1);
+                                        }
+                                    }
+                                }
+                            }
+                            DiffJumpSide::LeftInTarget => {
+                                if let Some(lid) = target_tab_id.as_deref()
+                                    && let Some(ltab) = self.tabs.iter().find(|t| t.id == lid)
+                                {
+                                    for r in &mut report.changed_ranges {
+                                        if r.preview.is_some()
+                                            && let Ok((line_0, _, true)) =
+                                                ltab.doc.line_and_col_at_byte(r.left_preview_start)
+                                        {
+                                            r.left_start_line = Some(line_0 + 1);
+                                        }
+                                    }
+                                }
+                                if let Some(rid) = secondary_tab_id.as_deref()
+                                    && let Some(rtab) = self.tabs.iter().find(|t| t.id == rid)
+                                {
+                                    for r in &mut report.changed_ranges {
+                                        if r.preview.is_some()
+                                            && let Ok((line_0, _, true)) =
+                                                rtab.doc.line_and_col_at_byte(r.right_preview_start)
+                                        {
+                                            r.right_start_line = Some(line_0 + 1);
+                                        }
+                                    }
+                                }
+                            }
+                            DiffJumpSide::None => {}
+                        }
+
+                        self.status_toast = if report.changed_ranges.is_empty() {
+                            if report.external_disk_changed && report.in_place_external_warning {
+                                format!("大文件对比完成：磁盘已被外部原地覆写 ({elapsed_ms:.1} ms)")
+                            } else {
+                                format!("大文件对比完成：两侧内容一致 ({elapsed_ms:.1} ms)")
+                            }
+                        } else {
+                            format!(
+                                "大文件对比完成：发现 {} 处差异 ({elapsed_ms:.1} ms)",
+                                report.changed_ranges.len()
+                            )
+                        };
+
+                        self.diff_view = Some(DiffViewState {
+                            title,
+                            left_label,
+                            right_label,
+                            payload: DiffPayload::LargeChunk(report),
+                            context_only: true,
+                            raw_left: None,
+                            raw_right: None,
+                            jump_side,
+                            target_tab_id,
+                            elapsed_ms: Some(elapsed_ms),
+                        });
+                    }
+                    Err(e) => {
+                        self.diff_view = None;
+                        self.status_toast = format!("大文件对比失败: {e}");
+                    }
+                }
+            }
+            Message::JumpToDiffByte {
+                byte_offset,
+                byte_len,
+            } => {
+                let target_id = self
+                    .diff_view
+                    .as_ref()
+                    .and_then(|dv| dv.target_tab_id.clone());
+                if let Some(tid) = target_id
+                    && let Some(idx) = self.tabs.iter().position(|t| t.id == tid)
+                {
+                    self.active_tab = idx;
+                    self.active_pane = PaneTarget::Primary;
+                }
+                if let Some(tab) = self.active_tab_mut() {
+                    let select_len = if byte_len <= 4096 { byte_len } else { 0 };
+                    tab.jump_to_byte_range(byte_offset, select_len);
+                }
+                self.close_diff_view();
+                return operation::focus(primary_editor_id());
             }
             Message::ToggleDiffContextOnly => {
                 if let Some(dv) = &mut self.diff_view
@@ -2956,7 +3192,7 @@ impl AppState {
                 }
             }
             Message::CloseDiffView => {
-                self.diff_view = None;
+                self.close_diff_view();
             }
             Message::OpenHistorySidebar => {
                 self.show_sidebar = true;
@@ -3004,14 +3240,20 @@ impl AppState {
                         .flatten()
                         .unwrap_or_default();
                     let report = diff_lines(&cp_text, &cur_text, true, 3);
+                    let tab_id = tab.id.clone();
+                    let tab_title = tab.title.clone();
+                    self.cancel_in_flight_diff();
                     self.diff_view = Some(DiffViewState {
                         title: format!("存档点对比：{} vs 当前编辑", entry.label),
                         left_label: entry.label,
-                        right_label: tab.title.clone(),
+                        right_label: tab_title,
                         payload: DiffPayload::Text(report),
                         context_only: true,
                         raw_left: Some(cp_text),
                         raw_right: Some(cur_text),
+                        jump_side: DiffJumpSide::None,
+                        target_tab_id: Some(tab_id),
+                        elapsed_ms: None,
                     });
                 }
             }
@@ -3512,7 +3754,7 @@ impl AppState {
                 } else if self.show_goto_line {
                     self.show_goto_line = false;
                 } else if self.diff_view.is_some() {
-                    self.diff_view = None;
+                    self.close_diff_view();
                 } else if self.show_find_bar {
                     self.search_cancel.store(true, Ordering::Relaxed);
                     self.is_searching = false;
@@ -3857,6 +4099,101 @@ mod tests {
         let _ = app.update(Message::ReopenClosedTab);
         assert_eq!(app.tabs.len(), 2);
         assert_eq!(app.active_tab().unwrap().doc.path(), Some(file_b.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_file_diff_compares_disk_with_current_edit_and_jumps_to_hunk() {
+        use nyanotepad_core::diff::{DiffLineKind, LargeDiffStrategy, diff_disk_with_snapshot};
+        use nyanotepad_core::source::PagedFileSource;
+
+        let dir = std::env::temp_dir().join("nyanotepad_test_large_diff_state");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_dir = dir.join("data");
+        let large_path = dir.join("huge.log");
+
+        // Build > 8 MiB file (exceeds FULL_TEXT_TOOL_LIMIT)
+        let line_unit = "2026-12-16 INFO payload_line_for_large_diff_test_0123456789\n";
+        let repeat_count = (FULL_TEXT_TOOL_LIMIT / line_unit.len()) + 500;
+        let mut raw = String::with_capacity(repeat_count * line_unit.len());
+        for _ in 0..repeat_count {
+            raw.push_str(line_unit);
+        }
+        std::fs::write(&large_path, &raw).unwrap();
+
+        let paths = DataPaths::resolve(Some(&data_dir), None);
+        let mut app = AppState::new_with_paths(paths, false);
+        let _ = app.open_path(large_path.clone());
+        assert!(app.active_tab().unwrap().is_large_file());
+
+        // Complete the full line index so exact 1-based line numbers are resolved
+        app.active_tab_mut().unwrap().doc.build_full_line_index().unwrap();
+
+        // Jump to line 5000 and insert an unsaved line in the editor
+        app.active_tab_mut().unwrap().jump_to_line(5000).unwrap();
+        let edit_offset = app.active_tab().unwrap().pane.cursor_byte;
+        let _ = app.update(Message::EditorCmd(
+            PaneTarget::Primary,
+            EditorCommand::InsertText("USER_UNSAVED_LARGE_EDIT\n".into()),
+        ));
+        assert!(app.active_tab().unwrap().dirty);
+
+        // Trigger Cmd/Ctrl+D (CompareActiveWithDisk)
+        let _ = app.update(Message::CompareActiveWithDisk);
+        let loading = app.diff_view.as_ref().expect("diff view should open");
+        assert!(loading.title.contains("磁盘文件 vs 当前编辑"));
+        assert_eq!(loading.left_label, "磁盘文件");
+        assert_eq!(loading.right_label, "当前编辑");
+        assert!(matches!(loading.payload, DiffPayload::Loading { .. }));
+
+        // Execute the core diff job and feed LargeDiffCompleted back into AppState
+        let tab_id = app.active_tab().unwrap().id.clone();
+        let snap = app.active_tab().unwrap().doc.snapshot();
+        let disk = PagedFileSource::open(&large_path).unwrap();
+        let report = diff_disk_with_snapshot(&disk, &snap, false, None).unwrap();
+        let job_id = app.diff_job_id;
+        let title = loading.title.clone();
+        let _ = app.update(Message::LargeDiffCompleted {
+            job_id,
+            target_tab_id: Some(tab_id),
+            secondary_tab_id: None,
+            title,
+            left_label: "磁盘文件".into(),
+            right_label: "当前编辑".into(),
+            jump_side: DiffJumpSide::RightInTarget,
+            elapsed_ms: 1.5,
+            result: Ok(report),
+        });
+
+        let dv = app.diff_view.as_ref().expect("diff view should contain report");
+        let DiffPayload::LargeChunk(rep) = &dv.payload else {
+            panic!("expected LargeChunk payload");
+        };
+        assert_eq!(rep.strategy, LargeDiffStrategy::PieceTableDirtyRegions);
+        assert_eq!(rep.changed_ranges.len(), 1);
+        let hunk = &rep.changed_ranges[0];
+        let hunk_right_start = hunk.right_start;
+        let hunk_right_len = (hunk.right_end - hunk.right_start) as usize;
+        assert_eq!(hunk_right_start, edit_offset);
+        assert!(hunk.right_start_line.is_some());
+        let preview = hunk.preview.as_ref().unwrap();
+        assert!(
+            preview
+                .lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Added && l.text == "USER_UNSAVED_LARGE_EDIT")
+        );
+
+        // Move cursor elsewhere, then click "定位到编辑器" -> jumps back to edit_offset & closes diff
+        app.active_tab_mut().unwrap().jump_to_line(1).unwrap();
+        let _ = app.update(Message::JumpToDiffByte {
+            byte_offset: hunk_right_start,
+            byte_len: hunk_right_len,
+        });
+        assert!(app.diff_view.is_none());
+        assert_eq!(app.active_tab().unwrap().pane.anchor_byte, Some(edit_offset));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
