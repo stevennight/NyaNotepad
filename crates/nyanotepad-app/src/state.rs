@@ -1,6 +1,6 @@
 use crate::editor_widget::{ClickKind, EditorCommand, EditorPaneState, MoveKind};
 use crate::jobs;
-use iced::widget::{Id, markdown, operation};
+use iced::widget::{Id, markdown, operation, scrollable};
 use iced::{Task, window};
 use nyanotepad_core::Document;
 use nyanotepad_core::buffer::EditOp;
@@ -27,6 +27,7 @@ use nyanotepad_core::session::{
 };
 use nyanotepad_core::source::PagedFileSource;
 use nyanotepad_core::text_tools::{TextTransform, apply_transform};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +44,26 @@ pub fn primary_editor_id() -> Id {
 
 pub fn split_editor_id() -> Id {
     Id::new("split_virtual_editor")
+}
+
+pub fn find_input_id() -> Id {
+    Id::new("find_bar_input")
+}
+
+pub fn palette_input_id() -> Id {
+    Id::new("command_palette_input")
+}
+
+pub fn palette_scroll_id() -> Id {
+    Id::new("command_palette_scroll")
+}
+
+pub fn goto_line_input_id() -> Id {
+    Id::new("goto_line_modal_input")
+}
+
+pub fn folder_search_input_id() -> Id {
+    Id::new("sidebar_folder_search_input")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +288,10 @@ pub enum Message {
     // Sidebar & Async Folder Search
     ToggleSidebar,
     SwitchSidebarMode(SidebarMode),
+    ToggleDirCollapsed(PathBuf),
+    RefreshWorkspace,
+    ResizeSidebar(f32),
+    SaveSidebarWidth,
     OpenFolderSearch,
     FolderSearchQueryChanged(String),
     RunFolderSearch,
@@ -477,6 +502,7 @@ pub struct AppState {
     pub sidebar_mode: SidebarMode,
     pub workspace_root: Option<PathBuf>,
     pub workspace_tree: Vec<TreeEntry>,
+    pub collapsed_dirs: HashSet<PathBuf>,
     pub folder_search_query: String,
     pub folder_search_hits: Vec<FolderSearchHit>,
     pub folder_search_summary: String,
@@ -541,6 +567,7 @@ impl AppState {
             sidebar_mode: SidebarMode::Files,
             workspace_root: None,
             workspace_tree: Vec::new(),
+            collapsed_dirs: HashSet::new(),
             folder_search_query: String::new(),
             folder_search_hits: Vec::new(),
             folder_search_summary: String::new(),
@@ -625,6 +652,23 @@ impl AppState {
 
     pub fn any_tab_indexing(&self) -> bool {
         self.tabs.iter().any(|t| t.indexing)
+    }
+
+    pub fn is_entry_hidden_by_collapse(&self, entry: &TreeEntry) -> bool {
+        if self.collapsed_dirs.is_empty() {
+            return false;
+        }
+        let mut cur = entry.parent.as_deref();
+        while let Some(parent) = cur {
+            if self.collapsed_dirs.contains(parent) {
+                return true;
+            }
+            cur = parent.parent();
+            if self.workspace_root.as_deref() == cur {
+                break;
+            }
+        }
+        false
     }
 
     /// Launch background SIMD full-file `LineIndex` tasks for any unindexed tabs (> 512 KiB).
@@ -2015,6 +2059,9 @@ impl AppState {
             Message::WorkspaceTreeLoaded(root, res) => match res {
                 Ok(tree) => {
                     let count = tree.len();
+                    if self.workspace_root.as_ref() != Some(&root) {
+                        self.collapsed_dirs.clear();
+                    }
                     self.workspace_tree = tree;
                     self.workspace_root = Some(root);
                     self.show_sidebar = true;
@@ -2136,6 +2183,7 @@ impl AppState {
                 self.show_command_palette = false;
                 self.show_settings = false;
                 self.goto_line_input.clear();
+                return operation::focus(goto_line_input_id());
             }
             Message::GotoLineInputChanged(v) => {
                 self.goto_line_input = v;
@@ -2170,6 +2218,7 @@ impl AppState {
             Message::OpenFindBar(with_replace) => {
                 self.show_find_bar = true;
                 self.show_replace_row = with_replace;
+                return operation::focus(find_input_id());
             }
             Message::CloseFindBar => {
                 self.search_cancel.store(true, Ordering::Relaxed);
@@ -2292,6 +2341,25 @@ impl AppState {
             Message::SwitchSidebarMode(mode) => {
                 self.sidebar_mode = mode;
                 self.show_sidebar = true;
+                if mode == SidebarMode::FolderSearch {
+                    return operation::focus(folder_search_input_id());
+                }
+            }
+            Message::ToggleDirCollapsed(path) => {
+                if !self.collapsed_dirs.remove(&path) {
+                    self.collapsed_dirs.insert(path);
+                }
+            }
+            Message::RefreshWorkspace => {
+                if let Some(root) = self.workspace_root.clone() {
+                    return self.open_folder_async(root);
+                }
+            }
+            Message::ResizeSidebar(width) => {
+                self.config.sidebar_width = width.clamp(170.0, 520.0);
+            }
+            Message::SaveSidebarWidth => {
+                let _ = self.config.save(&self.paths);
             }
             Message::OpenFolderSearch => {
                 if self.workspace_root.is_none() {
@@ -2301,6 +2369,7 @@ impl AppState {
                 }
                 self.show_sidebar = true;
                 self.sidebar_mode = SidebarMode::FolderSearch;
+                return operation::focus(folder_search_input_id());
             }
             Message::FolderSearchQueryChanged(q) => {
                 self.folder_search_query = q;
@@ -2749,10 +2818,31 @@ impl AppState {
                 self.show_command_palette = !self.show_command_palette;
                 self.command_query.clear();
                 self.command_selected_idx = 0;
+                if self.show_command_palette {
+                    return Task::batch([
+                        operation::focus(palette_input_id()),
+                        operation::scroll_to(
+                            palette_scroll_id(),
+                            scrollable::AbsoluteOffset {
+                                x: None,
+                                y: Some(0.0),
+                            },
+                        ),
+                    ]);
+                } else {
+                    return operation::focus(primary_editor_id());
+                }
             }
             Message::CommandQueryChanged(q) => {
                 self.command_query = q;
                 self.command_selected_idx = 0;
+                return operation::scroll_to(
+                    palette_scroll_id(),
+                    scrollable::AbsoluteOffset {
+                        x: None,
+                        y: Some(0.0),
+                    },
+                );
             }
             Message::CommandPaletteMove(delta) => {
                 if self.show_command_palette {
@@ -2760,6 +2850,16 @@ impl AppState {
                     if count > 0 {
                         let cur = self.command_selected_idx as i32;
                         self.command_selected_idx = (cur + delta).rem_euclid(count as i32) as usize;
+                        // Each palette item is ~33px tall; keep selected item smoothly inside the 300px viewport
+                        let item_h = 33.0f32;
+                        let target_y = ((self.command_selected_idx as f32 * item_h) - 120.0).max(0.0);
+                        return operation::scroll_to(
+                            palette_scroll_id(),
+                            scrollable::AbsoluteOffset {
+                                x: None,
+                                y: Some(target_y),
+                            },
+                        );
                     }
                 }
             }
@@ -3003,6 +3103,76 @@ mod tests {
             let restored2 = tab.doc.read_all_for_display(4096).unwrap().unwrap();
             assert!(restored2.starts_with("UNSAVED_HEADER: SECOND_line1\n"));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidebar_collapse_resize_and_dual_editable_split_stay_consistent() {
+        let dir = std::env::temp_dir().join("nyanotepad_test_stage3_ux");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = DataPaths::resolve(Some(&dir), None);
+        let mut app = AppState::new_with_paths(paths, false);
+
+        // Dual editable split viewing the SAME tab
+        let _ = app.update(Message::ToggleSplitView);
+        assert_eq!(app.split_tab, Some(0));
+
+        // Type in Primary pane, then edit in Split pane — both edit the same live Document!
+        let _ = app.update(Message::EditorCmd(
+            PaneTarget::Primary,
+            EditorCommand::InsertText("hello ".into()),
+        ));
+        let _ = app.update(Message::EditorCmd(PaneTarget::Split, EditorCommand::Focus));
+        assert_eq!(app.active_pane, PaneTarget::Split);
+        let _ = app.update(Message::EditorCmd(
+            PaneTarget::Split,
+            EditorCommand::Move {
+                kind: MoveKind::End,
+                select: false,
+            },
+        ));
+        let _ = app.update(Message::EditorCmd(
+            PaneTarget::Split,
+            EditorCommand::InsertText("world".into()),
+        ));
+        let text = app
+            .active_tab()
+            .unwrap()
+            .doc
+            .read_all_for_display(4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text, "hello world");
+
+        // Sidebar collapse hides children cleanly & resize clamps within [170, 520]
+        let root = PathBuf::from("/tmp/demo_root");
+        let sub = root.join("src");
+        let child = sub.join("main.rs");
+        app.workspace_root = Some(root.clone());
+        let sub_entry = TreeEntry {
+            path: sub.clone(),
+            parent: None,
+            name: "src".into(),
+            is_dir: true,
+            depth: 0,
+        };
+        let child_entry = TreeEntry {
+            path: child,
+            parent: Some(sub.clone()),
+            name: "main.rs".into(),
+            is_dir: false,
+            depth: 1,
+        };
+        assert!(!app.is_entry_hidden_by_collapse(&child_entry));
+        let _ = app.update(Message::ToggleDirCollapsed(sub.clone()));
+        assert!(!app.is_entry_hidden_by_collapse(&sub_entry));
+        assert!(app.is_entry_hidden_by_collapse(&child_entry));
+
+        let _ = app.update(Message::ResizeSidebar(999.0));
+        assert_eq!(app.config.sidebar_width, 520.0);
+        let _ = app.update(Message::ResizeSidebar(50.0));
+        assert_eq!(app.config.sidebar_width, 170.0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
