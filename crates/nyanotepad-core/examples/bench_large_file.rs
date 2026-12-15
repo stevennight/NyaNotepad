@@ -52,10 +52,24 @@ fn main() {
     let idx_elapsed = t_idx.elapsed();
     let throughput_gbs = (total as f64 / (1024.0 * 1024.0 * 1024.0)) / idx_elapsed.as_secs_f64();
 
-    // 4. Edit at head & tail
+    // 4. Unified virtual viewport jump to middle (line 2,000,000), edit, verify exact line count, and undo
+    let mid_line = (doc.total_lines_exact().unwrap_or(2) / 2).max(1);
+    let t_vp_mid = Instant::now();
+    let mid_vp = doc.read_viewport_from_line(mid_line, 60, 4096).unwrap();
+    let vp_mid_elapsed = t_vp_mid.elapsed();
+
+    let mid_off = mid_vp.first().map(|l| l.byte_start).unwrap_or(0);
     let t_edit = Instant::now();
-    doc.insert_str(0, "# Edited header line\n").unwrap();
+    let (_, _) = doc
+        .apply_text_edit(mid_off, mid_off, "# Edited mid-file line\n", mid_off, None)
+        .unwrap();
     let edit_elapsed = t_edit.elapsed();
+    let lines_after_edit = doc.total_lines_exact();
+
+    let t_undo = Instant::now();
+    let _ = doc.undo_with_cursor().unwrap();
+    let undo_elapsed = t_undo.elapsed();
+    let lines_after_undo = doc.total_lines_exact();
 
     let cached_mib = doc
         .buffer()
@@ -64,19 +78,34 @@ fn main() {
         .unwrap_or(0.0);
 
     println!("\n=== NyaNotepad Core Benchmark ({size_mb} MiB) ===");
-    println!("File size        : {:.2} MiB", total as f64 / (1024.0 * 1024.0));
-    println!("Encoding / EOL   : {} / {}", doc.encoding().name(), doc.line_ending().name());
-    println!("Open + 1st frame : {:?} ({} lines rendered)", open_elapsed, first_frame.len());
-    println!("Jump to tail     : {:?} ({} lines rendered)", tail_elapsed, tail_frame.len());
+    println!("File size          : {:.2} MiB", total as f64 / (1024.0 * 1024.0));
+    println!("Encoding / EOL     : {} / {}", doc.encoding().name(), doc.line_ending().name());
+    println!("Open + 1st frame   : {:?} ({} lines rendered)", open_elapsed, first_frame.len());
+    println!("Jump to tail       : {:?} ({} lines rendered)", tail_elapsed, tail_frame.len());
     println!(
-        "Full SIMD index  : {:?} ({} lines, {:.2} GiB/s)",
+        "Full SIMD index    : {:?} ({} lines, {:.2} GiB/s)",
         idx_elapsed,
         doc.line_index().total_lines(),
         throughput_gbs
     );
-    println!("Head insert edit : {:?}", edit_elapsed);
-    println!("LRU cache usage  : {:.2} MiB (bounded cap = 32 MiB)", cached_mib);
-    println!("Sample line 0    : {}", first_frame.first().map(String::as_str).unwrap_or(""));
+    println!(
+        "Virtual viewport @mid : {:?} (line {}, {} lines)",
+        vp_mid_elapsed,
+        mid_line + 1,
+        mid_vp.len()
+    );
+    println!(
+        "Mid-file edit      : {:?} (exact lines = {:?})",
+        edit_elapsed, lines_after_edit
+    );
+    println!(
+        "Mid-file undo      : {:?} (exact lines = {:?}, dirty = {})",
+        undo_elapsed,
+        lines_after_undo,
+        doc.is_dirty()
+    );
+    println!("LRU cache usage    : {:.2} MiB (bounded cap = 32 MiB)", cached_mib);
+    println!("Sample line 0      : {}", first_frame.first().map(String::as_str).unwrap_or(""));
 
     // Clean up temporary huge file so we don't waste disk space
     let _ = std::fs::remove_file(&file_path);
