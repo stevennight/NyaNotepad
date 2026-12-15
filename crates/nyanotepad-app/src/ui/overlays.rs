@@ -5,7 +5,7 @@ use crate::state::{
     quick_open_scroll_id,
 };
 use crate::theme::{self, Palette};
-use crate::ui::{h_divider, with_tooltip};
+use crate::ui::{h_divider, results_widget, with_tooltip};
 use iced::widget::{
     Space, button, center, column, container, mouse_area, opaque, row, scrollable, stack, text,
     text_input, tooltip,
@@ -180,37 +180,12 @@ pub fn find_replace_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
 }
 
 pub fn search_results_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
-    let mut list = column![].spacing(2);
-    for (idx, m) in state.find_matches.iter().take(200).enumerate() {
-        let is_cur = state.find_current_idx == Some(idx);
-        list = list.push(
-            button(
-                row![
-                    text(format!("L{:<7} @{:<10}", m.line_number, m.byte_offset))
-                        .font(Font::MONOSPACE)
-                        .size(11.5)
-                        .color(p.accent),
-                    text(&m.preview)
-                        .font(Font::MONOSPACE)
-                        .size(12)
-                        .color(p.text_primary)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .width(Fill)
-            .padding([3, 8])
-            .style(theme::rail_button(p, is_cur))
-            .on_press(Message::JumpToSearchMatch(idx)),
-        );
-    }
-
+    let suffix = if state.find_truncated { "+" } else { "" };
     let header = row![
         text(format!(
-            "查找结果（前 {} / {} 项，点击跳转）",
-            state.find_matches.len().min(200),
-            state.find_matches.len()
+            "查找结果（共 {}{} 项，点击或 F3 跳转）",
+            state.find_matches.len(),
+            suffix
         ))
         .size(11.5)
         .color(p.text_muted),
@@ -225,9 +200,15 @@ pub fn search_results_panel(state: &AppState, p: Palette) -> Element<'_, Message
     container(
         column![
             header,
-            scrollable(list)
-                .style(theme::custom_scrollable(p))
-                .height(Length::Fixed(140.0)),
+            container(results_widget::search_results_list(
+                &state.find_matches,
+                state.find_current_idx,
+                p,
+                state.config.editor_font,
+                150.0,
+            ))
+            .style(theme::surface(p.editor_bg, p.border, 1.0))
+            .width(Fill),
         ]
         .spacing(4)
         .width(Fill),

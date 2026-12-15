@@ -702,3 +702,34 @@ fn toggle_line_comment_and_move_lines_vertical_are_single_undo_steps() {
         "    let a = 1;\n    let b = 2;\n    let c = 3;"
     );
 }
+
+#[test]
+fn search_preview_is_single_line_utf8_safe_and_centers_far_matches() {
+    use nyanotepad_core::search::{SearchOptions, search_document};
+    let mut doc = Document::new_untitled();
+    // Long CJK line (> 220 chars) where target keyword sits far past byte 160, plus tabs & CRLF
+    let prefix = "中文日志前缀数据".repeat(30); // 240 chars, 720 bytes
+    let content = format!("\t{prefix} 目标关键词 结尾片段\r\n第二行\t目标关键词\r\n");
+    doc.apply_text_edit(0, 0, &content, 0, None).unwrap();
+
+    let opts = SearchOptions {
+        query: "目标关键词".into(),
+        ..Default::default()
+    };
+    let rep = search_document(&doc, &opts).unwrap();
+    assert_eq!(rep.matches.len(), 2);
+
+    for m in &rep.matches {
+        assert!(!m.preview.contains('\n'));
+        assert!(!m.preview.contains('\r'));
+        assert!(!m.preview.contains('\t'));
+        assert!(!m.preview.contains('\u{FFFD}'));
+        assert_eq!(
+            &m.preview[m.preview_match_start..m.preview_match_end],
+            "目标关键词"
+        );
+    }
+    assert!(rep.matches[0].preview.starts_with('…'));
+    assert_eq!(rep.matches[0].line_number, 1);
+    assert_eq!(rep.matches[1].line_number, 2);
+}

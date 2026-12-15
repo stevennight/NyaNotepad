@@ -2779,15 +2779,25 @@ impl AppState {
                 if let Some(m) = self.find_matches.get(idx).cloned() {
                     self.find_current_idx = Some(idx);
                     let tab_idx = self.focused_tab_index();
+                    let font_size = self.config.font_size;
+                    let word_wrap = self.config.word_wrap;
                     if let Some(tab) = self.tabs.get_mut(tab_idx) {
                         tab.jump_to_byte_range(m.byte_offset, m.byte_len);
+                        tab.pane.ensure_cursor_visible(&tab.doc, font_size, word_wrap);
                         if self.active_pane == PaneTarget::Split {
                             self.split_pane.anchor_byte = tab.pane.anchor_byte;
                             self.split_pane.cursor_byte = tab.pane.cursor_byte;
                             self.split_pane.scroll_y_lines = tab.pane.scroll_y_lines;
+                            self.split_pane.scroll_x_px = tab.pane.scroll_x_px;
                         }
                     }
-                    self.status_toast = format!("定位到第 {} 行: {}", m.line_number, m.preview);
+                    let snippet: String = if m.preview.chars().count() > 44 {
+                        let s: String = m.preview.chars().take(44).collect();
+                        format!("{s}…")
+                    } else {
+                        m.preview.clone()
+                    };
+                    self.status_toast = format!("定位到第 {} 行: {snippet}", m.line_number);
                 }
             }
             Message::ToggleSidebar => {

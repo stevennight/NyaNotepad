@@ -37,6 +37,8 @@ pub struct SearchMatch {
     pub byte_len: usize,
     pub line_number: u64,
     pub preview: String,
+    pub preview_match_start: usize,
+    pub preview_match_end: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -169,12 +171,15 @@ fn search_utf8_snapshot(
                 memchr::memchr_iter(b'\n', &window[line_cursor_pos..m.start()]).count() as u64;
             line_cursor_pos = m.start();
 
-            let preview = extract_preview(&window, m.start(), m.end(), snapshot.encoding());
+            let (preview, preview_match_start, preview_match_end) =
+                extract_preview(&window, m.start(), m.end(), 160);
             matches.push(SearchMatch {
                 byte_offset: abs_start,
                 byte_len: m.end() - m.start(),
                 line_number: line_cursor_no,
                 preview,
+                preview_match_start,
+                preview_match_end,
             });
         }
 
@@ -271,11 +276,15 @@ fn search_encoded_snapshot(
                 let end_char = decoded[..m.end()].chars().count();
                 let raw_start = map.get(start_char).copied().unwrap_or(0);
                 let raw_end = map.get(end_char).copied().unwrap_or(line_raw.len());
+                let (preview, preview_match_start, preview_match_end) =
+                    build_single_line_preview(&decoded, m.start(), m.end(), 160);
                 matches.push(SearchMatch {
                     byte_offset: line_abs_start + raw_start as u64,
                     byte_len: raw_end.saturating_sub(raw_start),
                     line_number: line_no,
-                    preview: decoded.chars().take(160).collect::<String>().trim().to_string(),
+                    preview,
+                    preview_match_start,
+                    preview_match_end,
                 });
             }
 
@@ -296,18 +305,134 @@ fn search_encoded_snapshot(
     Ok(SearchReport { matches, truncated })
 }
 
-fn extract_preview(window: &[u8], start: usize, end: usize, encoding: TextEncoding) -> String {
-    let line_start = memchr::memrchr(b'\n', &window[..start])
+/// Build a guaranteed single-line, UTF-8-safe preview centered around `[match_byte_start..match_byte_end]`,
+/// returning `(preview, highlight_byte_start, highlight_byte_end)`.
+pub fn build_single_line_preview(
+    raw_line: &str,
+    match_byte_start: usize,
+    match_byte_end: usize,
+    max_chars: usize,
+) -> (String, usize, usize) {
+    let max_chars = max_chars.max(16);
+    let m_start_b = match_byte_start.min(raw_line.len());
+    let m_end_b = match_byte_end.clamp(m_start_b, raw_line.len());
+
+    let mut chars: Vec<char> = Vec::with_capacity(raw_line.len().min(max_chars * 2));
+    let mut m_start_c = None;
+    let mut m_end_c = None;
+
+    for (b_idx, ch) in raw_line.char_indices() {
+        if m_start_c.is_none() && b_idx >= m_start_b {
+            m_start_c = Some(chars.len());
+        }
+        if m_end_c.is_none() && b_idx >= m_end_b {
+            m_end_c = Some(chars.len());
+        }
+        let clean = if ch == '\t' || ch == '\r' || ch == '\n' || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        chars.push(clean);
+    }
+    let m_start_c = m_start_c.unwrap_or(chars.len());
+    let m_end_c = m_end_c.unwrap_or(chars.len()).max(m_start_c);
+
+    // Trim leading/trailing spaces without eating into the matched span
+    let lead = chars[..m_start_c]
+        .iter()
+        .take_while(|c| c.is_whitespace())
+        .count();
+    let mut tail = chars.len();
+    while tail > m_end_c && chars[tail - 1].is_whitespace() {
+        tail -= 1;
+    }
+
+    let trimmed = &chars[lead..tail];
+    let rel_start = m_start_c - lead;
+    let rel_end = m_end_c - lead;
+
+    let (win_start, win_end) = if trimmed.len() <= max_chars {
+        (0, trimmed.len())
+    } else if rel_start + 24 < max_chars {
+        (0, max_chars)
+    } else {
+        let desired_start = rel_start.saturating_sub(max_chars / 3);
+        let max_start = trimmed.len().saturating_sub(max_chars);
+        let ws = desired_start.min(max_start);
+        (ws, (ws + max_chars).min(trimmed.len()))
+    };
+
+    let mut out = String::with_capacity((win_end - win_start) * 2 + 8);
+    if win_start > 0 {
+        out.push('…');
+    }
+
+    let mut hl_start = out.len();
+    let mut hl_end = out.len();
+    let mut set_start = false;
+
+    for (offset, &ch) in trimmed[win_start..win_end].iter().enumerate() {
+        let ci = win_start + offset;
+        if !set_start && ci >= rel_start {
+            hl_start = out.len();
+            set_start = true;
+        }
+        out.push(ch);
+        if ci + 1 <= rel_end && set_start {
+            hl_end = out.len();
+        }
+    }
+    if !set_start {
+        hl_start = out.len();
+        hl_end = out.len();
+    } else if rel_end <= rel_start {
+        hl_end = hl_start;
+    }
+
+    if win_end < trimmed.len() {
+        out.push('…');
+    }
+
+    (out, hl_start, hl_end)
+}
+
+fn extract_preview(
+    window: &[u8],
+    start: usize,
+    end: usize,
+    max_chars: usize,
+) -> (String, usize, usize) {
+    let raw_line_start = memchr::memrchr2(b'\n', b'\r', &window[..start])
         .map(|i| i + 1)
-        .unwrap_or_else(|| start.saturating_sub(60));
-    let line_end = memchr::memchr2(b'\n', b'\r', &window[end..])
+        .unwrap_or(0);
+    let mut line_start = raw_line_start.max(start.saturating_sub(512));
+    // Avoid starting in the middle of a multi-byte UTF-8 sequence when capped on huge lines
+    while line_start < start && (window[line_start] & 0xC0) == 0x80 {
+        line_start += 1;
+    }
+
+    let raw_line_end = memchr::memchr2(b'\n', b'\r', &window[end..])
         .map(|i| end + i)
-        .unwrap_or_else(|| (end + 80).min(window.len()));
-    let slice_end = line_end.min(line_start + 160);
-    encoding
-        .decode_for_display(&window[line_start..slice_end])
-        .trim()
-        .to_string()
+        .unwrap_or(window.len());
+    let mut line_end = raw_line_end.min((end + 512).min(window.len()));
+    while line_end > end && line_end < window.len() && (window[line_end] & 0xC0) == 0x80 {
+        line_end -= 1;
+    }
+
+    let match_end_clamped = end.min(line_end);
+    let before = String::from_utf8_lossy(&window[line_start..start]);
+    let matched = String::from_utf8_lossy(&window[start..match_end_clamped]);
+    let after = String::from_utf8_lossy(&window[match_end_clamped..line_end]);
+
+    let mut full = String::with_capacity(before.len() + matched.len() + after.len());
+    full.push_str(&before);
+    let m_start = full.len();
+    full.push_str(&matched);
+    let m_end = full.len();
+    full.push_str(&after);
+
+    build_single_line_preview(&full, m_start, m_end, max_chars)
 }
 
 /// Streaming Replace All directly on a `Document` (works for both small and multi-hundred-MB files!).
@@ -492,16 +617,7 @@ pub fn search_directory_cancellable(
                 line_no += memchr::memchr_iter(b'\n', &bytes[last_scan_pos..m.start()]).count();
                 last_scan_pos = m.start();
 
-                let line_start = memchr::memrchr(b'\n', &bytes[..m.start()])
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
-                let line_end = memchr::memchr2(b'\n', b'\r', &bytes[m.end()..])
-                    .map(|i| m.end() + i)
-                    .unwrap_or(bytes.len());
-                let slice_end = line_end.min(line_start + 140);
-                let preview = String::from_utf8_lossy(&bytes[line_start..slice_end])
-                    .trim()
-                    .to_string();
+                let (preview, _, _) = extract_preview(&bytes, m.start(), m.end(), 140);
 
                 hits.push(FolderSearchHit {
                     path: path.clone(),

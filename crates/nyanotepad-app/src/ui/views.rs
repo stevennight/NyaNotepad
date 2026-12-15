@@ -1,12 +1,13 @@
-use crate::editor_widget::VirtualCodeEditor;
+use crate::editor_widget::{VirtualCodeEditor, editor_font};
 use crate::state::{
     AppState, DiffPayload, DiffViewState, Message, PaneTarget, primary_editor_id, split_editor_id,
 };
 use crate::theme::{self, Palette};
 use crate::ui::{format_bytes, h_divider};
 use iced::widget::{Space, button, column, container, markdown, row, scrollable, text};
-use iced::{Alignment, Element, Fill, Font, Theme};
+use iced::{Alignment, Element, Fill, Font, Length, Pixels, Theme};
 use nyanotepad_core::diff::{ChunkDiffKind, DiffLineKind};
+use nyanotepad_core::session::EditorFontPreference;
 
 pub fn main_editor_area(state: &AppState, p: Palette) -> Element<'_, Message> {
     let Some(tab) = state.active_tab() else {
@@ -126,7 +127,11 @@ pub fn secondary_split_pane(state: &AppState, split_idx: usize, p: Palette) -> E
         .into()
 }
 
-pub fn diff_view_panel(dv: &DiffViewState, p: Palette) -> Element<'_, Message> {
+pub fn diff_view_panel(
+    dv: &DiffViewState,
+    p: Palette,
+    font_pref: EditorFontPreference,
+) -> Element<'_, Message> {
     let summary = match &dv.payload {
         DiffPayload::Text(rep) => {
             let trunc = if rep.truncated { "（已限流）" } else { "" };
@@ -171,15 +176,17 @@ pub fn diff_view_panel(dv: &DiffViewState, p: Palette) -> Element<'_, Message> {
             .on_press(Message::CloseDiffView),
     );
 
+    let code_font = editor_font(font_pref);
     let body: Element<'_, Message> = match &dv.payload {
         DiffPayload::Text(rep) => {
-            let mut lines_col = column![].spacing(1);
+            let mut lines_col = column![].spacing(1).width(Fill);
             if rep.lines.is_empty() {
                 lines_col = lines_col.push(
                     container(text("两侧内容完全一致，没有差异 ✓").size(13).color(p.accent))
                         .padding(16),
                 );
             } else {
+                let lh = text::LineHeight::Absolute(Pixels(19.0));
                 for line in rep.lines.iter().take(1500) {
                     let (prefix, bg, fg) = match line.kind {
                         DiffLineKind::Added => ("+", p.diff_add_bg, p.diff_add_fg),
@@ -188,24 +195,68 @@ pub fn diff_view_panel(dv: &DiffViewState, p: Palette) -> Element<'_, Message> {
                     };
                     let lno = line
                         .left_line
-                        .map(|n| format!("{n:>5}"))
-                        .unwrap_or_else(|| "     ".into());
+                        .map(|n| n.to_string())
+                        .unwrap_or_default();
                     let rno = line
                         .right_line
-                        .map(|n| format!("{n:>5}"))
-                        .unwrap_or_else(|| "     ".into());
+                        .map(|n| n.to_string())
+                        .unwrap_or_default();
+
+                    let row_el = row![
+                        container(
+                            text(lno)
+                                .font(code_font)
+                                .line_height(lh)
+                                .size(11.5)
+                                .color(p.text_muted)
+                                .align_x(text::Alignment::Right)
+                                .wrapping(text::Wrapping::None)
+                                .width(Fill),
+                        )
+                        .width(Length::Fixed(46.0))
+                        .clip(true),
+                        container(
+                            text(rno)
+                                .font(code_font)
+                                .line_height(lh)
+                                .size(11.5)
+                                .color(p.text_muted)
+                                .align_x(text::Alignment::Right)
+                                .wrapping(text::Wrapping::None)
+                                .width(Fill),
+                        )
+                        .width(Length::Fixed(46.0))
+                        .clip(true),
+                        container(
+                            text(prefix)
+                                .font(code_font)
+                                .line_height(lh)
+                                .size(12.5)
+                                .color(fg)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .width(Length::Fixed(14.0))
+                        .clip(true),
+                        container(
+                            text(&line.text)
+                                .font(code_font)
+                                .line_height(lh)
+                                .size(12.5)
+                                .color(fg)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .width(Fill)
+                        .clip(true),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Fill);
 
                     lines_col = lines_col.push(
-                        container(
-                            text(format!("{lno} {rno}  {prefix} {}", line.text))
-                                .font(Font::MONOSPACE)
-                                .line_height(1.4)
-                                .size(12.5)
-                                .color(fg),
-                        )
-                        .style(theme::flat_surface(bg))
-                        .padding([2, 12])
-                        .width(Fill),
+                        container(row_el)
+                            .style(theme::flat_surface(bg))
+                            .padding([2, 12])
+                            .width(Fill),
                     );
                 }
             }

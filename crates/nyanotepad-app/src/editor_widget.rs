@@ -917,7 +917,7 @@ fn caret_point_in_paragraph(para: &GraphicsParagraph, disp_byte: usize, line_h: 
 }
 
 /// Compute exact highlight rectangles (handles single OR wrapped multi-row lines!) for `[start_b..end_b)`.
-fn highlight_rects_in_paragraph(
+pub(crate) fn highlight_rects_in_paragraph(
     para: &GraphicsParagraph,
     start_b: usize,
     end_b: usize,

@@ -1,9 +1,10 @@
+use crate::editor_widget::editor_font;
 use crate::icons;
 use crate::state::{AppState, Message, SidebarMode, folder_search_input_id, fuzzy_score};
 use crate::theme::{self, Palette};
 use crate::ui::{format_bytes, h_divider};
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
-use iced::{Alignment, Element, Fill, Length};
+use iced::{Alignment, Element, Fill, Length, Padding, Pixels};
 
 pub fn sidebar_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
     let header_title = match state.sidebar_mode {
@@ -233,7 +234,14 @@ pub fn sidebar_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
             ]
             .spacing(4);
 
-            let mut hits_col = column![].spacing(3);
+            let code_font = editor_font(state.config.editor_font);
+            let mut hits_col = column![]
+                .spacing(3)
+                .padding(Padding {
+                    right: 10.0,
+                    ..Padding::ZERO
+                })
+                .width(Fill);
             for hit in state.folder_search_hits.iter().take(150) {
                 let fname = hit
                     .path
@@ -243,14 +251,31 @@ pub fn sidebar_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
                 hits_col = hits_col.push(
                     button(
                         column![
-                            text(format!("{fname}:{}", hit.line_number))
-                                .size(11.5)
-                                .color(p.accent),
-                            text(&hit.preview).size(11.5).color(p.text_muted),
+                            container(
+                                text(format!("{fname}:{}", hit.line_number))
+                                    .size(11.5)
+                                    .line_height(text::LineHeight::Absolute(Pixels(16.0)))
+                                    .color(p.accent)
+                                    .wrapping(text::Wrapping::None),
+                            )
+                            .width(Fill)
+                            .clip(true),
+                            container(
+                                text(&hit.preview)
+                                    .font(code_font)
+                                    .size(11.5)
+                                    .line_height(text::LineHeight::Absolute(Pixels(16.0)))
+                                    .color(p.text_muted)
+                                    .wrapping(text::Wrapping::None),
+                            )
+                            .width(Fill)
+                            .clip(true),
                         ]
-                        .spacing(1),
+                        .spacing(2)
+                        .width(Fill),
                     )
                     .width(Fill)
+                    .clip(true)
                     .padding([4, 6])
                     .style(theme::ghost_button(p))
                     .on_press(Message::OpenFolderHit(

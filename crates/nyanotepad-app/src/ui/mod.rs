@@ -1,4 +1,5 @@
 mod overlays;
+mod results_widget;
 mod sidebar;
 mod views;
 
@@ -69,7 +70,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     }
 
     if let Some(dv) = &state.diff_view {
-        editor_col = editor_col.push(views::diff_view_panel(dv, p));
+        editor_col = editor_col.push(views::diff_view_panel(dv, p, state.config.editor_font));
     } else if state.show_markdown_preview {
         let left_pane = container(views::main_editor_area(state, p))
             .width(Length::FillPortion(1))
