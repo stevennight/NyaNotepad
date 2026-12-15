@@ -16,4 +16,5 @@ Desktop.ini
 
 # Local test fixtures / large sample files
 /fixtures/large/
+/dist/
 *.log

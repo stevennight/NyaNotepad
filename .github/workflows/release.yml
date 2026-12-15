@@ -1,0 +1,213 @@
+name: Release
+
+# Push an annotated tag v<VERSION> (matching Cargo.toml [workspace.package].version)
+# to build cross-platform releases (macOS arm64 ad-hoc signed DMG, Windows x64 portable zip,
+# Linux x64 tar.gz), generate SHA256SUMS, and publish a GitHub Release with the tag's notes.
+# Versions with a suffix (e.g. v0.2.0-beta.1) are published as pre-releases.
+# Running manually (workflow_dispatch) performs a dry-run build and uploads artifacts only.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify version and tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Validate Cargo.toml version and tag
+        id: meta
+        shell: bash
+        run: |
+          cargo_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag_ver="${GITHUB_REF_NAME#v}"
+            if [ "${GITHUB_REF_NAME}" != "v${cargo_ver}" ]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version ${cargo_ver}" >&2
+              exit 1
+            fi
+            version="${tag_ver}"
+          else
+            version="${cargo_ver}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          case "$version" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev fonts-noto-cjk
+
+      - name: Set up Rust
+        shell: bash
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      - name: Run workspace tests
+        shell: bash
+        run: cargo test --workspace --release --locked
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos_arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - label: windows_x64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - label: linux_x64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev
+
+      - name: Set up Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+          rustup target add ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }} -p nyanotepad-app
+
+      - name: Package macOS ad-hoc signed DMG
+        if: matrix.label == 'macos_arm64'
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          bash packaging/package_macos.sh \
+            "${VERSION}" \
+            "target/${TARGET}/release/nyanotepad" \
+            "dist"
+
+      - name: Package Windows x64 portable zip
+        if: matrix.label == 'windows_x64'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage\NyaNotepad | Out-Null
+          Copy-Item "target\${env:TARGET}\release\nyanotepad.exe" stage\NyaNotepad\nyanotepad.exe
+          Copy-Item README.md stage\NyaNotepad\README.md
+          Compress-Archive -Path stage\NyaNotepad\* -DestinationPath "dist\NyaNotepad_${env:VERSION}_windows_x64.zip" -Force
+          Get-ChildItem dist
+
+      - name: Package Linux x64 tar.gz
+        if: matrix.label == 'linux_x64'
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist stage/NyaNotepad
+          cp "target/${TARGET}/release/nyanotepad" stage/NyaNotepad/nyanotepad
+          chmod +x stage/NyaNotepad/nyanotepad
+          cp README.md stage/NyaNotepad/README.md
+          tar -C stage -czf "dist/NyaNotepad_${VERSION}_linux_x64.tar.gz" NyaNotepad
+          ls -lh dist
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: desktop-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        if: github.ref_type == 'tag'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Extract tag release notes
+        id: notes
+        if: github.ref_type == 'tag'
+        run: |
+          if [ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || true)" = "tag" ]; then
+            {
+              echo "body<<EOF_RELEASE_NOTES"
+              git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}"
+              echo "EOF_RELEASE_NOTES"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "body=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          path: dist
+          pattern: desktop-*
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        run: |
+          cd dist
+          rm -f SHA256SUMS
+          sha256sum * > SHA256SUMS
+          ls -lh
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+        with:
+          name: NyaNotepad ${{ github.ref_name }}
+          body: ${{ steps.notes.outputs.body }}
+          prerelease: ${{ needs.verify.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: dist/*
