@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "nyanotepad-app"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "iced",
  "nyanotepad-core",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "nyanotepad-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chardetng",
