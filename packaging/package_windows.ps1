@@ -38,27 +38,30 @@ try {
     Compress-Archive -Path (Join-Path $appStage "*") -DestinationPath $zipPath -Force
 
     # 2. NSIS Installer (-setup.exe)
-    $makensis = Get-Command makensis -ErrorAction SilentlyContinue
-    if (-not $makensis) {
+    $makensisExe = $null
+    $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $makensisExe = $cmd.Source
+    } else {
         $candidates = @(
             "C:\Program Files (x86)\NSIS\makensis.exe",
             "C:\Program Files\NSIS\makensis.exe"
         )
         foreach ($c in $candidates) {
             if (Test-Path $c) {
-                $makensis = Get-Item $c
+                $makensisExe = $c
                 break
             }
         }
     }
-    if (-not $makensis) {
+    if (-not $makensisExe) {
         throw "makensis.exe was not found. Install NSIS (e.g. choco install nsis -y) and retry."
     }
 
-    $setupOut = (Resolve-Path $OutDir).Path + "\NyaNotepad_${Version}_x64-setup.exe"
+    $setupOut = Join-Path (Resolve-Path $OutDir).Path "NyaNotepad_${Version}_x64-setup.exe"
     if (Test-Path $setupOut) { Remove-Item $setupOut -Force }
 
-    & $makensis.FullName `
+    & $makensisExe `
         "/DVERSION=$Version" `
         "/DVI_VERSION=$viVersion" `
         "/DSOURCE_DIR=$appStage" `
