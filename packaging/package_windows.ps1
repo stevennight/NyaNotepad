@@ -61,12 +61,19 @@ try {
     $setupOut = Join-Path (Resolve-Path $OutDir).Path "NyaNotepad_${Version}_x64-setup.exe"
     if (Test-Path $setupOut) { Remove-Item $setupOut -Force }
 
-    & $makensisExe `
-        "/DVERSION=$Version" `
-        "/DVI_VERSION=$viVersion" `
-        "/DSOURCE_DIR=$appStage" `
-        "/DOUTFILE=$setupOut" `
-        "packaging\windows\NyaNotepad.nsi"
+    $nsisArgs = @(
+        "/DVERSION=$Version",
+        "/DVI_VERSION=$viVersion",
+        "/DSOURCE_DIR=$appStage",
+        "/DOUTFILE=$setupOut"
+    )
+    if (Test-Path "packaging\icons\icon.ico") {
+        $iconFullPath = (Resolve-Path "packaging\icons\icon.ico").Path
+        $nsisArgs += "/DICON=$iconFullPath"
+    }
+    $nsisArgs += "packaging\windows\NyaNotepad.nsi"
+
+    & $makensisExe @nsisArgs
     if ($LASTEXITCODE -ne 0) {
         throw "makensis failed with exit code $LASTEXITCODE"
     }

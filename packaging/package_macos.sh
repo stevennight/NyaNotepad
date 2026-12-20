@@ -28,6 +28,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_PATH" "$APP/Contents/MacOS/nyanotepad"
 chmod +x "$APP/Contents/MacOS/nyanotepad"
 
+if [ -f "packaging/icons/icon.icns" ]; then
+  cp "packaging/icons/icon.icns" "$APP/Contents/Resources/AppIcon.icns"
+fi
+
 sed "s/__VERSION__/${VERSION}/g" packaging/Info.plist.in > "$APP/Contents/Info.plist"
 
 # Ad-hoc sign the .app bundle and strictly verify the signature

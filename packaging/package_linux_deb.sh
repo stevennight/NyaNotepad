@@ -23,7 +23,9 @@ mkdir -p \
   "$PKG/DEBIAN" \
   "$PKG/usr/bin" \
   "$PKG/usr/share/applications" \
-  "$PKG/usr/share/doc/nyanotepad"
+  "$PKG/usr/share/doc/nyanotepad" \
+  "$PKG/usr/share/icons/hicolor/512x512/apps" \
+  "$PKG/usr/share/icons/hicolor/scalable/apps"
 
 cp "$BIN_PATH" "$PKG/usr/bin/nyanotepad"
 chmod 0755 "$PKG/usr/bin/nyanotepad"
@@ -31,12 +33,19 @@ chmod 0755 "$PKG/usr/bin/nyanotepad"
 if [ -f "README.md" ]; then
   cp "README.md" "$PKG/usr/share/doc/nyanotepad/README.md"
 fi
+if [ -f "packaging/icons/icon.png" ]; then
+  cp "packaging/icons/icon.png" "$PKG/usr/share/icons/hicolor/512x512/apps/nyanotepad.png"
+fi
+if [ -f "packaging/icons/icon.svg" ]; then
+  cp "packaging/icons/icon.svg" "$PKG/usr/share/icons/hicolor/scalable/apps/nyanotepad.svg"
+fi
 
 cat > "$PKG/usr/share/applications/nyanotepad.desktop" <<'EOF'
 [Desktop Entry]
 Name=NyaNotepad
 Comment=Lightweight high-performance text editor for huge files
 Exec=/usr/bin/nyanotepad %F
+Icon=nyanotepad
 Terminal=false
 Type=Application
 Categories=Utility;TextEditor;Development;

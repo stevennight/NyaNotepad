@@ -14,6 +14,11 @@ use iced::{Event, Subscription, Task, Theme, event, time, window};
 use state::{AppState, Message};
 use std::time::Duration;
 
+fn app_window_icon() -> Option<window::Icon> {
+    const ICON_RGBA: &[u8] = include_bytes!("../assets/window_icon_64.rgba");
+    window::icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok()
+}
+
 fn main() -> iced::Result {
     if let Some(code) = updater::handle_cli_flags() {
         std::process::exit(code);
@@ -25,6 +30,10 @@ fn main() -> iced::Result {
         .title(AppState::window_title)
         .theme(AppState::theme)
         .subscription(subscription)
+        .window(window::Settings {
+            icon: app_window_icon(),
+            ..Default::default()
+        })
         .exit_on_close_request(false)
         .run();
 

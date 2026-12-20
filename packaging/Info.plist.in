@@ -8,6 +8,8 @@
     <string>NyaNotepad</string>
     <key>CFBundleExecutable</key>
     <string>nyanotepad</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.stevennight.nyanotepad</string>
     <key>CFBundleInfoDictionaryVersion</key>

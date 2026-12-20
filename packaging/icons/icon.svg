@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- Deep Tokyo-Dark sapphire-slate squircle backdrop with subtle Nya teal glow -->
+    <linearGradient id="bg" x1="120" y1="80" x2="900" y2="940" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2a3659"/>
+      <stop offset="0.48" stop-color="#192036"/>
+      <stop offset="1" stop-color="#0e1322"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="320" cy="240" r="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#62d9ca" stop-opacity="0.28"/>
+      <stop offset="0.55" stop-color="#7aa2f7" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#7aa2f7" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="160" y1="60" x2="860" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8cb4ff" stop-opacity="0.45"/>
+      <stop offset="0.5" stop-color="#62d9ca" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#1d2640" stop-opacity="0.6"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="250" y1="190" x2="770" y2="840" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e3ecff"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="600" y1="196" x2="776" y2="372" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#62d9ca"/>
+      <stop offset="1" stop-color="#7aa2f7"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="250" y1="196" x2="250" y2="828" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#62d9ca"/>
+      <stop offset="1" stop-color="#7aa2f7"/>
+    </linearGradient>
+    <linearGradient id="caretGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#62d9ca"/>
+      <stop offset="1" stop-color="#5a90ff"/>
+    </linearGradient>
+    <filter id="sheetShadow" x="-15%" y="-12%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="26" stdDeviation="28" flood-color="#050812" flood-opacity="0.52"/>
+    </filter>
+  </defs>
+
+  <!-- Outer macOS/cross-platform squircle tile -->
+  <rect x="44" y="44" width="936" height="936" rx="212" fill="url(#bg)"/>
+  <rect x="44" y="44" width="936" height="936" rx="212" fill="url(#glow)"/>
+  <rect x="48" y="48" width="928" height="928" rx="208" fill="none" stroke="url(#rim)" stroke-width="8"/>
+
+  <!-- Main document sheet with folded corner -->
+  <g filter="url(#sheetShadow)">
+    <path d="M286 196 H608 L776 364 V786 C776 811 756 832 730 832 H286 C260 832 240 811 240 786 V242 C240 216 260 196 286 196 Z" fill="url(#paper)"/>
+    <!-- Subtle left editor gutter strip (signature code/notepad look) -->
+    <path d="M286 196 H338 V832 H286 C260 832 240 811 240 786 V242 C240 216 260 196 286 196 Z" fill="#d8e5fc"/>
+    <path d="M240 242 C240 216 260 196 286 196 H286 V832 H286 C260 832 240 811 240 786 Z" fill="url(#accentBar)"/>
+
+    <!-- Folded corner triangle -->
+    <path d="M608 196 V322 C608 345 627 364 650 364 H776 Z" fill="url(#fold)"/>
+    <path d="M608 364 L776 364 L776 382 L636 382 C618 382 608 374 608 364 Z" fill="#182238" opacity="0.10"/>
+  </g>
+
+  <!-- Gutter line-number dots cleanly centered inside gutter -->
+  <g fill="#738ec4" opacity="0.72">
+    <rect x="300" y="314" width="24" height="16" rx="8"/>
+    <rect x="300" y="424" width="24" height="16" rx="8"/>
+    <rect x="300" y="534" width="24" height="16" rx="8"/>
+    <rect x="300" y="644" width="24" height="16" rx="8"/>
+    <rect x="300" y="732" width="24" height="16" rx="8"/>
+  </g>
+
+  <!-- Clean geometric code/text lines -->
+  <rect x="374" y="302" width="184" height="40" rx="20" fill="#1b243b"/>
+  <rect x="374" y="412" width="322" height="40" rx="20" fill="#23304f"/>
+  <!-- Highlighted active editor line band -->
+  <rect x="354" y="504" width="388" height="76" rx="18" fill="#7aa2f7" opacity="0.16"/>
+  <rect x="374" y="522" width="212" height="40" rx="20" fill="#2563eb"/>
+  <!-- Glowing active text caret -->
+  <rect x="610" y="510" width="22" height="64" rx="11" fill="url(#caretGrad)"/>
+
+  <rect x="374" y="632" width="276" height="40" rx="20" fill="#23304f" opacity="0.82"/>
+  <rect x="374" y="722" width="166" height="36" rx="18" fill="#38bdf8" opacity="0.75"/>
+</svg>
