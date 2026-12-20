@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-/// Run CPU/IO-bound work on a dedicated OS thread without blocking Iced's UI event loop.
+/// Run CPU/IO-bound work on Tokio's blocking thread pool without blocking Iced's UI event loop.
+/// If a background task panics or is cancelled, log the failure instead of crashing the UI thread.
 pub fn spawn_blocking_task<T, M>(
     work: impl FnOnce() -> T + Send + 'static,
     map: impl FnOnce(T) -> M + Send + 'static,
@@ -23,19 +24,22 @@ where
     T: Send + 'static,
     M: Send + 'static,
 {
-    Task::perform(
-        async move {
-            let (tx, rx) = iced::futures::channel::oneshot::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(work());
-            });
-            rx.await
-        },
-        move |res| match res {
-            Ok(v) => map(v),
-            Err(_) => unreachable!("background worker thread panicked before sending result"),
-        },
-    )
+    Task::future(async move {
+        match tokio::task::spawn_blocking(work).await {
+            Ok(v) => Some(map(v)),
+            Err(err) => {
+                crate::crash_log::log_event(
+                    "background_task_error",
+                    &format!("spawn_blocking task failed: {err}"),
+                );
+                None
+            }
+        }
+    })
+    .then(|opt| match opt {
+        Some(msg) => Task::done(msg),
+        None => Task::none(),
+    })
 }
 
 pub fn pick_file_async<M: Send + 'static>(map: impl FnOnce(Option<PathBuf>) -> M + Send + 'static) -> Task<M> {

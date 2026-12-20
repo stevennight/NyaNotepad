@@ -413,6 +413,7 @@ pub enum Message {
 
     // Live External File Watcher
     WindowFocused,
+    WindowUnfocused,
     CheckExternalChanges,
     ExternalWatchTick,
     ExternalChangesDetected(Vec<String>),
@@ -569,6 +570,7 @@ pub struct AppState {
     edit_burst_id: u64,
 
     // Async job coordination
+    pub window_focused: bool,
     pub is_searching: bool,
     pub is_folder_searching: bool,
     pub is_saving: bool,
@@ -649,6 +651,7 @@ impl AppState {
             status_toast: "已保护 ✓".into(),
             last_edit_at: None,
             edit_burst_id: 1,
+            window_focused: true,
             is_searching: false,
             is_folder_searching: false,
             is_saving: false,
@@ -3393,8 +3396,20 @@ impl AppState {
                 }
                 Err(e) => self.status_toast = format!("恢复默认目录失败: {e}"),
             },
-            Message::WindowFocused | Message::CheckExternalChanges | Message::ExternalWatchTick => {
+            Message::WindowFocused => {
+                self.window_focused = true;
                 return self.probe_external_changes_bg();
+            }
+            Message::WindowUnfocused => {
+                self.window_focused = false;
+            }
+            Message::CheckExternalChanges => {
+                return self.probe_external_changes_bg();
+            }
+            Message::ExternalWatchTick => {
+                if self.window_focused {
+                    return self.probe_external_changes_bg();
+                }
             }
             Message::ExternalChangesDetected(changed_ids) => {
                 self.watch_in_flight = false;
@@ -4194,6 +4209,40 @@ mod tests {
         });
         assert!(app.diff_view.is_none());
         assert_eq!(app.active_tab().unwrap().pane.anchor_byte, Some(edit_offset));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_watch_tick_pauses_when_window_unfocused() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyanotepad_focus_watch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+
+        let mut app = AppState::new_with_paths(DataPaths::resolve(Some(&dir), None), false);
+        let _ = app.open_path(file);
+        assert!(app.window_focused);
+        assert!(!app.watch_in_flight);
+
+        let _ = app.update(Message::WindowUnfocused);
+        assert!(!app.window_focused);
+        let _ = app.update(Message::ExternalWatchTick);
+        assert!(
+            !app.watch_in_flight,
+            "unfocused window must not schedule background external watch ticks"
+        );
+
+        let _ = app.update(Message::WindowFocused);
+        assert!(app.window_focused);
+        assert!(
+            app.watch_in_flight,
+            "regaining focus should immediately probe external file changes"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -13,3 +13,4 @@ path = "src/main.rs"
 iced.workspace = true
 nyanotepad-core = { path = "../nyanotepad-core" }
 rfd.workspace = true
+tokio = { version = "1.0", features = ["rt", "rt-multi-thread"] }

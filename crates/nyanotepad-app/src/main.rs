@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod crash_log;
 mod editor_widget;
 mod icons;
 mod jobs;
@@ -13,12 +14,19 @@ use state::{AppState, Message};
 use std::time::Duration;
 
 fn main() -> iced::Result {
-    iced::application(AppState::boot, AppState::update, ui::view)
+    let _ = crash_log::init_crash_logging();
+
+    let res = iced::application(AppState::boot, AppState::update, ui::view)
         .title(AppState::window_title)
         .theme(AppState::theme)
         .subscription(subscription)
         .exit_on_close_request(false)
-        .run()
+        .run();
+
+    if let Err(ref err) = res {
+        crash_log::log_event("iced_run_error", &format!("{err:?}"));
+    }
+    res
 }
 
 fn subscription(state: &AppState) -> Subscription<Message> {
@@ -32,10 +40,17 @@ fn subscription(state: &AppState) -> Subscription<Message> {
     };
 
     let mut subs = vec![events];
-    if state.any_tail_active() {
-        subs.push(time::every(Duration::from_millis(700)).map(|_| Message::ExternalWatchTick));
-    } else if state.has_disk_tabs() {
-        subs.push(time::every(Duration::from_millis(1600)).map(|_| Message::ExternalWatchTick));
+    // Pause background polling when the window is unfocused/minimized so iced_winit
+    // does not trigger periodic redraws while the window is hidden or minimized.
+    // Returning to the window fires `WindowFocused`, which immediately checks disk changes.
+    if state.window_focused {
+        if state.any_tail_active() {
+            subs.push(time::every(Duration::from_millis(700)).map(|_| Message::ExternalWatchTick));
+        } else if state.has_disk_tabs() {
+            subs.push(
+                time::every(Duration::from_millis(1600)).map(|_| Message::ExternalWatchTick),
+            );
+        }
     }
     Subscription::batch(subs)
 }
@@ -76,6 +91,7 @@ fn dispatch_event(
     match ev {
         Event::Window(window::Event::CloseRequested) => Some(Message::AppCloseRequested(win_id)),
         Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
+        Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused),
         Event::Window(window::Event::FileHovered(path)) => Some(Message::FileHovered(path)),
         Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft),
         Event::Window(window::Event::FileDropped(path)) => Some(Message::OpenPath(path)),

@@ -1999,6 +1999,7 @@ dependencies = [
  "iced",
  "nyanotepad-core",
  "rfd",
+ "tokio",
 ]
 
 [[package]]
