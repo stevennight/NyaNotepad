@@ -1,4 +1,6 @@
+use crate::updater::{self, UpdateCheckResult};
 use iced::Task;
+use nyanotepad_core::session::UpdateChannel;
 use nyanotepad_core::buffer::BufferSnapshot;
 use nyanotepad_core::diff::{LargeFileDiffReport, diff_disk_with_snapshot, diff_large_snapshots};
 use nyanotepad_core::encoding::TextEncoding;
@@ -220,6 +222,44 @@ pub fn probe_external_changes_async<M: Send + 'static>(
                 }
             }
             changed
+        },
+        map,
+    )
+}
+
+pub fn check_for_updates_async<M: Send + 'static>(
+    channel: UpdateChannel,
+    is_portable: bool,
+    map: impl FnOnce(Result<UpdateCheckResult, String>) -> M + Send + 'static,
+) -> Task<M> {
+    let version = updater::app_version().to_string();
+    let repo = updater::update_repository().to_string();
+    Task::perform(
+        async move { updater::check_for_updates(&version, &repo, channel, is_portable).await },
+        map,
+    )
+}
+
+pub fn download_and_install_update_async<M: Send + 'static>(
+    requested_version: String,
+    channel: UpdateChannel,
+    is_portable: bool,
+    updates_root: PathBuf,
+    map: impl FnOnce(Result<(), String>) -> M + Send + 'static,
+) -> Task<M> {
+    let version = updater::app_version().to_string();
+    let repo = updater::update_repository().to_string();
+    Task::perform(
+        async move {
+            updater::download_and_launch_update(
+                &version,
+                &repo,
+                &requested_version,
+                channel,
+                is_portable,
+                &updates_root,
+            )
+            .await
         },
         map,
     )

@@ -12,5 +12,20 @@ path = "src/main.rs"
 [dependencies]
 iced.workspace = true
 nyanotepad-core = { path = "../nyanotepad-core" }
+reqwest.workspace = true
 rfd.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tokio = { version = "1.0", features = ["rt", "rt-multi-thread"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.55"

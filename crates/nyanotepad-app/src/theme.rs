@@ -218,33 +218,111 @@ pub fn rail_button(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) 
     }
 }
 
-pub fn tab_container(p: Palette, active: bool) -> impl Fn(&Theme) -> container::Style {
+pub fn tab_container(p: Palette, active: bool, hovered: bool) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(Background::Color(if active {
             p.tab_active_bg
+        } else if hovered {
+            p.tab_hover_bg
         } else {
             Color::TRANSPARENT
         })),
+        border: Border::default(),
+        ..Default::default()
+    }
+}
+
+/// NyaTerminal-style tab close button: rounded 5px, subtle red highlight on hover.
+pub fn tab_close_button(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: if hovered {
+                Some(Background::Color(Color::from_rgba8(0xe4, 0x4d, 0x5b, 0.22)))
+            } else {
+                None
+            },
+            text_color: if hovered {
+                Color::from_rgb8(0xff, 0x7d, 0x88)
+            } else {
+                p.text_muted
+            },
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 5.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// NyaTerminal-style flush full-height tab bar icon button (sidebar toggle, +, switcher, actions).
+pub fn tabbar_action_button(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = if active || hovered {
+            Some(Background::Color(p.tab_hover_bg))
+        } else {
+            None
+        };
+        button::Style {
+            background: bg,
+            text_color: if active || hovered {
+                p.accent
+            } else {
+                p.text_muted
+            },
+            border: Border::default(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Floating glass-like dropdown card matching NyaTerminal's `.tab-switcher-menu`.
+pub fn tab_switcher_card(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(p.panel_bg)),
         border: Border {
-            color: if active { p.border } else { Color::TRANSPARENT },
-            width: if active { 1.0 } else { 0.0 },
-            radius: 6.0.into(),
+            color: p.border,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba8(0, 0, 0, 0.45),
+            offset: Vector::new(0.0, 14.0),
+            blur_radius: 36.0,
         },
         ..Default::default()
     }
 }
 
-pub fn tab_label_button(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let text_color = if active || matches!(status, button::Status::Hovered) {
-            p.text_primary
+pub fn tab_switcher_row(p: Palette, active: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: if active {
+            Some(Background::Color(p.accent_soft))
         } else {
-            p.text_muted
-        };
-        button::Style {
-            background: None,
-            text_color,
-            border: Border::default(),
+            None
+        },
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 10.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn update_banner_surface(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        // Blend 10% accent into panel_bg (matches NyaTerminal's `.update-banner`)
+        let bg = Color::from_rgb(
+            p.panel_bg.r * 0.90 + p.accent.r * 0.10,
+            p.panel_bg.g * 0.90 + p.accent.g * 0.10,
+            p.panel_bg.b * 0.90 + p.accent.b * 0.10,
+        );
+        container::Style {
+            background: Some(Background::Color(bg)),
             ..Default::default()
         }
     }

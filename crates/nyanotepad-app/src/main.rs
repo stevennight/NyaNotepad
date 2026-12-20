@@ -7,6 +7,7 @@ mod jobs;
 mod state;
 mod theme;
 mod ui;
+mod updater;
 
 use iced::keyboard::{self, Key, Modifiers};
 use iced::{Event, Subscription, Task, Theme, event, time, window};
@@ -14,6 +15,10 @@ use state::{AppState, Message};
 use std::time::Duration;
 
 fn main() -> iced::Result {
+    if let Some(code) = updater::handle_cli_flags() {
+        std::process::exit(code);
+    }
+
     let _ = crash_log::init_crash_logging();
 
     let res = iced::application(AppState::boot, AppState::update, ui::view)
@@ -40,6 +45,9 @@ fn subscription(state: &AppState) -> Subscription<Message> {
     };
 
     let mut subs = vec![events];
+    if state.dragging_tab.is_some() {
+        subs.push(event::listen_with(filter_tab_drag_release));
+    }
     // Pause background polling when the window is unfocused/minimized so iced_winit
     // does not trigger periodic redraws while the window is hidden or minimized.
     // Returning to the window fires `WindowFocused`, which immediately checks disk changes.
@@ -80,6 +88,21 @@ fn filter_event_with_quick_open(
     win_id: window::Id,
 ) -> Option<Message> {
     dispatch_event(ev, status, win_id, ModalKeyMode::QuickOpen)
+}
+
+fn filter_tab_drag_release(
+    ev: Event,
+    _status: event::Status,
+    _win_id: window::Id,
+) -> Option<Message> {
+    if matches!(
+        ev,
+        Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
+    ) {
+        Some(Message::TabDragEnd)
+    } else {
+        None
+    }
 }
 
 fn dispatch_event(
@@ -225,6 +248,9 @@ impl AppState {
         let mut state = Self::new_and_restore();
         let mut tasks = vec![iced::widget::operation::focus(state::primary_editor_id())];
         tasks.push(state.schedule_missing_line_indexes());
+        if state.config.auto_check_updates {
+            tasks.push(state.start_update_check(false));
+        }
         (state, Task::batch(tasks))
     }
 }

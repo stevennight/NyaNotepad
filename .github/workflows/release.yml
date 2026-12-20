@@ -1,8 +1,9 @@
 name: Release
 
 # Push an annotated tag v<VERSION> (matching Cargo.toml [workspace.package].version)
-# to build cross-platform releases (macOS arm64 ad-hoc signed DMG, Windows x64 portable zip,
-# Linux x64 tar.gz), generate SHA256SUMS, and publish a GitHub Release with the tag's notes.
+# to build cross-platform installers & portable archives (macOS arm64 ad-hoc signed DMG,
+# Windows x64 NSIS setup.exe + portable zip, Linux x64 .deb + tar.gz), generate SHA256SUMS
+# (used by the built-in silent auto-updater), and publish a GitHub Release with the tag's notes.
 # Versions with a suffix (e.g. v0.2.0-beta.1) are published as pre-releases.
 # Running manually (workflow_dispatch) performs a dry-run build and uploads artifacts only.
 on:
@@ -112,6 +113,9 @@ jobs:
 
       - name: Build release binary
         shell: bash
+        env:
+          NYANOTEPAD_VERSION: ${{ needs.verify.outputs.version }}
+          NYANOTEPAD_UPDATE_REPOSITORY: ${{ github.repository }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p nyanotepad-app
 
       - name: Package macOS ad-hoc signed DMG
@@ -124,22 +128,30 @@ jobs:
           bash packaging/package_macos.sh \
             "${VERSION}" \
             "target/${TARGET}/release/nyanotepad" \
-            "dist"
+            "dist" \
+            "arm64"
 
-      - name: Package Windows x64 portable zip
+      - name: Ensure NSIS is available
+        if: matrix.label == 'windows_x64'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+
+      - name: Package Windows x64 NSIS installer and portable zip
         if: matrix.label == 'windows_x64'
         shell: pwsh
         env:
           VERSION: ${{ needs.verify.outputs.version }}
           TARGET: ${{ matrix.target }}
         run: |
-          New-Item -ItemType Directory -Force -Path dist, stage\NyaNotepad | Out-Null
-          Copy-Item "target\${env:TARGET}\release\nyanotepad.exe" stage\NyaNotepad\nyanotepad.exe
-          Copy-Item README.md stage\NyaNotepad\README.md
-          Compress-Archive -Path stage\NyaNotepad\* -DestinationPath "dist\NyaNotepad_${env:VERSION}_windows_x64.zip" -Force
-          Get-ChildItem dist
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/package_windows.ps1 `
+            -Version "${env:VERSION}" `
+            -BinaryPath "target\${env:TARGET}\release\nyanotepad.exe" `
+            -OutDir "dist"
 
-      - name: Package Linux x64 tar.gz
+      - name: Package Linux x64 deb installer and tar.gz
         if: matrix.label == 'linux_x64'
         shell: bash
         env:
@@ -151,6 +163,11 @@ jobs:
           chmod +x stage/NyaNotepad/nyanotepad
           cp README.md stage/NyaNotepad/README.md
           tar -C stage -czf "dist/NyaNotepad_${VERSION}_linux_x64.tar.gz" NyaNotepad
+          bash packaging/package_linux_deb.sh \
+            "${VERSION}" \
+            "target/${TARGET}/release/nyanotepad" \
+            "dist" \
+            "amd64"
           ls -lh dist
 
       - name: Upload release artifacts

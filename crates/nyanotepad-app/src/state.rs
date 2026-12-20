@@ -2,6 +2,7 @@ use crate::editor_widget::{
     ClickKind, EditorCommand, EditorPaneState, MoveKind, comment_prefix_for_ext, max_scroll_lines,
 };
 use crate::jobs;
+use crate::updater::{self, UpdateCheckResult};
 use iced::widget::{Id, markdown, operation, scrollable};
 use iced::{Task, window};
 use nyanotepad_core::Document;
@@ -23,7 +24,7 @@ use nyanotepad_core::search::{
 };
 use nyanotepad_core::session::{
     AppConfig, EditorFontPreference, SessionSnapshot, SessionTabRecord, ThemePreference,
-    read_draft_file, remove_draft_file,
+    UpdateChannel, read_draft_file, remove_draft_file,
 };
 use nyanotepad_core::text_tools::{TextTransform, apply_transform};
 use std::collections::HashSet;
@@ -71,6 +72,10 @@ pub fn quick_open_input_id() -> Id {
 
 pub fn quick_open_scroll_id() -> Id {
     Id::new("quick_open_modal_scroll")
+}
+
+pub fn tab_bar_scroll_id() -> Id {
+    Id::new("tab_bar_strip_scroll")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +280,14 @@ pub enum Message {
     CopyTabPath(usize),
     OpenTabInSplit(usize),
     OpenTabContextMenu(usize),
+    ToggleTabSwitcher,
+    SelectTabFromSwitcher(usize),
+    TabDragStart(usize),
+    TabDragHover(usize),
+    TabDragEnd,
+    TabHoverChanged(Option<usize>),
+    MoveTab(usize, usize),
+    TabBarWheelScroll(f32),
     ConfirmCloseSave,
     ConfirmCloseDiscard,
     CancelModal,
@@ -430,6 +443,20 @@ pub enum Message {
     TogglePromptOnExit,
     ToggleAutoReloadClean,
 
+    // App Updates (check & silent auto-update)
+    CheckForUpdates { manual: bool },
+    UpdateCheckCompleted {
+        seq: u64,
+        manual: bool,
+        result: Result<UpdateCheckResult, String>,
+    },
+    SetUpdateChannel(UpdateChannel),
+    ToggleAutoCheckUpdates,
+    DownloadAndInstallUpdate,
+    UpdateInstallCompleted(Result<(), String>),
+    OpenUpdateReleaseUrl(String),
+    DismissUpdateBanner,
+
     // Command Palette & Quick Open
     ToggleCommandPalette,
     CommandQueryChanged(String),
@@ -488,6 +515,7 @@ pub enum CommandId {
     CycleEncoding,
     CycleLineEnding,
     CheckExternalChanges,
+    CheckForUpdates,
     SortAsc,
     SortDesc,
     DedupLines,
@@ -552,6 +580,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: CommandId::TogglePromptOnExit, label: "切换退出策略：无感持久会话 / 退出时询问", shortcut: "" },
     CommandSpec { id: CommandId::ToggleAutoReloadClean, label: "切换干净标签页外部变更自动重载", shortcut: "" },
     CommandSpec { id: CommandId::CheckExternalChanges, label: "立即检查磁盘外部修改", shortcut: "" },
+    CommandSpec { id: CommandId::CheckForUpdates, label: "检查软件更新 (Check for Updates)", shortcut: "" },
 ];
 
 pub struct AppState {
@@ -627,7 +656,19 @@ pub struct AppState {
     pub closed_tabs_history: Vec<PathBuf>,
     pub pending_modal: Option<PendingModal>,
     pub context_menu: Option<ContextMenuState>,
+    pub show_tab_switcher: bool,
+    pub dragging_tab: Option<usize>,
+    pub drag_over_tab: Option<usize>,
+    pub hovered_tab: Option<usize>,
     pub hovered_file: Option<PathBuf>,
+
+    // Software Update state
+    pub update_check_busy: bool,
+    pub update_install_busy: bool,
+    pub update_check_result: Option<UpdateCheckResult>,
+    pub update_error: Option<String>,
+    pub update_banner_dismissed: bool,
+    update_check_seq: u64,
 }
 
 impl AppState {
@@ -702,7 +743,17 @@ impl AppState {
             closed_tabs_history: Vec::new(),
             pending_modal: None,
             context_menu: None,
+            show_tab_switcher: false,
+            dragging_tab: None,
+            drag_over_tab: None,
+            hovered_tab: None,
             hovered_file: None,
+            update_check_busy: false,
+            update_install_busy: false,
+            update_check_result: None,
+            update_error: None,
+            update_banner_dismissed: false,
+            update_check_seq: 0,
         };
 
         app.restore_session();
@@ -1111,6 +1162,53 @@ impl AppState {
             tab.external_change_pending = false;
             tab.clear_wal(&self.paths);
         }
+    }
+
+    pub fn effective_update_channel(&self) -> UpdateChannel {
+        UpdateChannel::resolve_for_version(self.config.update_channel, updater::app_version())
+    }
+
+    pub fn start_update_check(&mut self, manual: bool) -> Task<Message> {
+        self.update_check_seq = self.update_check_seq.wrapping_add(1);
+        let seq = self.update_check_seq;
+        self.update_check_busy = true;
+        if manual {
+            self.update_error = None;
+            self.status_toast = "正在检查更新…".into();
+        }
+        let channel = self.effective_update_channel();
+        let is_portable = self.paths.is_portable;
+        jobs::check_for_updates_async(channel, is_portable, move |result| {
+            Message::UpdateCheckCompleted {
+                seq,
+                manual,
+                result,
+            }
+        })
+    }
+
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id.clone());
+        let split_id = self
+            .split_tab
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.id.clone());
+
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+
+        if let Some(aid) = active_id
+            && let Some(pos) = self.tabs.iter().position(|t| t.id == aid)
+        {
+            self.active_tab = pos;
+        }
+        if let Some(sid) = split_id {
+            self.split_tab = self.tabs.iter().position(|t| t.id == sid);
+        }
+        self.persist_session();
     }
 
     fn close_tab_immediately(&mut self, idx: usize) {
@@ -2360,6 +2458,7 @@ impl AppState {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NewTab => {
+                self.show_tab_switcher = false;
                 self.create_untitled_tab();
                 self.persist_session();
                 return operation::focus(primary_editor_id());
@@ -2454,6 +2553,7 @@ impl AppState {
             }
             Message::OpenTabInSplit(idx) => {
                 self.context_menu = None;
+                self.show_tab_switcher = false;
                 if idx < self.tabs.len() {
                     self.show_markdown_preview = false;
                     self.split_tab = Some(idx);
@@ -2462,14 +2562,58 @@ impl AppState {
             }
             Message::OpenTabContextMenu(idx) => {
                 if idx < self.tabs.len() {
+                    self.show_tab_switcher = false;
                     // Position neatly right beneath the tab bar near the clicked tab
-                    let approx_x = 56.0 + (idx as f32 * 130.0).min(780.0);
+                    let approx_x = 88.0 + (idx as f32 * 150.0).min(780.0);
                     self.context_menu = Some(ContextMenuState {
                         x: approx_x,
-                        y: 38.0,
+                        y: 44.0,
                         kind: ContextMenuKind::Tab { idx },
                     });
                 }
+            }
+            Message::ToggleTabSwitcher => {
+                self.context_menu = None;
+                self.show_tab_switcher = !self.show_tab_switcher;
+            }
+            Message::SelectTabFromSwitcher(idx) => {
+                self.show_tab_switcher = false;
+                return self.update(Message::SelectTab(idx));
+            }
+            Message::TabDragStart(idx) => {
+                if idx < self.tabs.len() {
+                    self.dragging_tab = Some(idx);
+                    self.drag_over_tab = Some(idx);
+                    return self.update(Message::SelectTab(idx));
+                }
+            }
+            Message::TabDragHover(idx) => {
+                if self.dragging_tab.is_some() && idx < self.tabs.len() {
+                    self.drag_over_tab = Some(idx);
+                }
+            }
+            Message::TabDragEnd => {
+                if let (Some(from), Some(to)) = (self.dragging_tab.take(), self.drag_over_tab.take())
+                    && from != to
+                {
+                    self.move_tab(from, to);
+                }
+            }
+            Message::TabHoverChanged(idx) => {
+                self.hovered_tab = idx;
+            }
+            Message::MoveTab(from, to) => {
+                self.context_menu = None;
+                self.move_tab(from, to);
+            }
+            Message::TabBarWheelScroll(delta_x) => {
+                return operation::scroll_by(
+                    tab_bar_scroll_id(),
+                    scrollable::AbsoluteOffset {
+                        x: delta_x,
+                        y: 0.0,
+                    },
+                );
             }
             Message::ConfirmCloseSave => {
                 if let Some(PendingModal::CloseDirtyTab(idx)) = self.pending_modal.take() {
@@ -3562,6 +3706,120 @@ impl AppState {
                     "干净标签页外部变更：横幅询问".into()
                 };
             }
+            Message::CheckForUpdates { manual } => {
+                return self.start_update_check(manual);
+            }
+            Message::UpdateCheckCompleted {
+                seq,
+                manual,
+                result,
+            } => {
+                if seq != self.update_check_seq {
+                    return Task::none();
+                }
+                self.update_check_busy = false;
+                match result {
+                    Ok(res) => {
+                        self.update_error = None;
+                        match &res {
+                            UpdateCheckResult::Available { latest_version, .. } => {
+                                self.update_banner_dismissed = false;
+                                if manual {
+                                    self.status_toast =
+                                        format!("发现新版本 v{latest_version}");
+                                }
+                            }
+                            UpdateCheckResult::UpToDate {
+                                current_version, ..
+                            } => {
+                                if manual {
+                                    self.status_toast =
+                                        format!("已是最新版本 v{current_version} ✓");
+                                }
+                            }
+                        }
+                        self.update_check_result = Some(res);
+                    }
+                    Err(err) => {
+                        if manual {
+                            self.update_error = Some(err.clone());
+                            self.status_toast = format!("检查更新失败: {err}");
+                        }
+                    }
+                }
+            }
+            Message::SetUpdateChannel(channel) => {
+                self.config.update_channel = Some(channel);
+                let _ = self.config.save(&self.paths);
+                self.update_check_result = None;
+                self.update_error = None;
+                self.update_banner_dismissed = false;
+                return self.start_update_check(true);
+            }
+            Message::ToggleAutoCheckUpdates => {
+                self.config.auto_check_updates = !self.config.auto_check_updates;
+                let _ = self.config.save(&self.paths);
+                self.status_toast = if self.config.auto_check_updates {
+                    "启动时自动检查更新：已开启".into()
+                } else {
+                    "启动时自动检查更新：已关闭".into()
+                };
+            }
+            Message::DownloadAndInstallUpdate => {
+                if self.update_install_busy {
+                    return Task::none();
+                }
+                if let Some(UpdateCheckResult::Available {
+                    latest_version,
+                    channel,
+                    can_auto_update,
+                    release_url,
+                    ..
+                }) = self.update_check_result.clone()
+                {
+                    if !can_auto_update {
+                        if let Err(err) = updater::open_external_url(&release_url) {
+                            self.status_toast = err;
+                        }
+                        return Task::none();
+                    }
+                    self.update_install_busy = true;
+                    self.update_error = None;
+                    self.status_toast =
+                        format!("正在下载并校验 v{latest_version} 安装包…");
+                    let updates_root = self.paths.updates_dir();
+                    let is_portable = self.paths.is_portable;
+                    return jobs::download_and_install_update_async(
+                        latest_version,
+                        channel,
+                        is_portable,
+                        updates_root,
+                        Message::UpdateInstallCompleted,
+                    );
+                }
+            }
+            Message::UpdateInstallCompleted(result) => {
+                self.update_install_busy = false;
+                match result {
+                    Ok(()) => {
+                        // Persist full WAL & session state before quitting so zero edits are lost!
+                        self.persist_session();
+                        return iced::exit();
+                    }
+                    Err(err) => {
+                        self.update_error = Some(err.clone());
+                        self.status_toast = format!("自动更新失败: {err}");
+                    }
+                }
+            }
+            Message::OpenUpdateReleaseUrl(url) => {
+                if let Err(err) = updater::open_external_url(&url) {
+                    self.status_toast = err;
+                }
+            }
+            Message::DismissUpdateBanner => {
+                self.update_banner_dismissed = true;
+            }
             Message::ToggleCommandPalette => {
                 self.show_command_palette = !self.show_command_palette;
                 self.show_quick_open = false;
@@ -3737,6 +3995,7 @@ impl AppState {
                     CommandId::CycleEncoding => Message::CycleEncoding,
                     CommandId::CycleLineEnding => Message::CycleLineEnding,
                     CommandId::CheckExternalChanges => Message::CheckExternalChanges,
+                    CommandId::CheckForUpdates => Message::CheckForUpdates { manual: true },
                     CommandId::SortAsc => Message::ApplyTextTool(TextTransform::SortLinesAsc),
                     CommandId::SortDesc => Message::ApplyTextTool(TextTransform::SortLinesDesc),
                     CommandId::DedupLines => Message::ApplyTextTool(TextTransform::DeduplicateLines),
@@ -3754,8 +4013,12 @@ impl AppState {
                 return self.update(next);
             }
             Message::DismissOverlays => {
+                self.dragging_tab = None;
+                self.drag_over_tab = None;
                 if self.context_menu.is_some() {
                     self.context_menu = None;
+                } else if self.show_tab_switcher {
+                    self.show_tab_switcher = false;
                 } else if self.pending_modal.is_some() {
                     self.pending_modal = None;
                 } else if self.show_command_palette {
@@ -4243,6 +4506,77 @@ mod tests {
             app.watch_in_flight,
             "regaining focus should immediately probe external file changes"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_drag_reorder_switcher_and_update_banner_state_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyanotepad_tab_updater_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = AppState::new_with_paths(DataPaths::resolve(Some(&dir), None), false);
+        let _ = app.update(Message::NewTab);
+        let _ = app.update(Message::NewTab);
+        assert_eq!(app.tabs.len(), 3);
+        let id0 = app.tabs[0].id.clone();
+        let id1 = app.tabs[1].id.clone();
+        let id2 = app.tabs[2].id.clone();
+
+        // Open tab 1 in split view, select tab 0, then drag tab 0 onto slot 2
+        let _ = app.update(Message::OpenTabInSplit(1));
+        let _ = app.update(Message::TabDragStart(0));
+        let _ = app.update(Message::TabDragHover(2));
+        let _ = app.update(Message::TabDragEnd);
+
+        assert_eq!(app.tabs[0].id, id1);
+        assert_eq!(app.tabs[1].id, id2);
+        assert_eq!(app.tabs[2].id, id0);
+        assert_eq!(app.active_tab, 2, "active tab must follow moved tab");
+        assert_eq!(app.split_tab, Some(0), "split tab index must follow moved tab");
+
+        // Tab switcher toggle + select
+        let _ = app.update(Message::ToggleTabSwitcher);
+        assert!(app.show_tab_switcher);
+        let _ = app.update(Message::SelectTabFromSwitcher(1));
+        assert!(!app.show_tab_switcher);
+        assert_eq!(app.active_tab, 1);
+
+        // Update check completion -> banner shows -> dismiss hides it
+        let seq = app.update_check_seq;
+        let _ = app.update(Message::UpdateCheckCompleted {
+            seq,
+            manual: true,
+            result: Ok(UpdateCheckResult::Available {
+                current_version: "0.1.2".into(),
+                latest_version: "0.2.0".into(),
+                channel: UpdateChannel::Stable,
+                release_name: "NyaNotepad v0.2.0".into(),
+                release_notes: "New tabs & silent auto-update".into(),
+                published_at: "2026-12-20T00:00:00Z".into(),
+                release_url: "https://github.com/stevennight/NyaNotepad/releases/tag/v0.2.0".into(),
+                can_auto_update: true,
+                support_reason: None,
+            }),
+        });
+        assert!(!app.update_banner_dismissed);
+        assert!(matches!(
+            app.update_check_result,
+            Some(UpdateCheckResult::Available { .. })
+        ));
+        let _ = app.update(Message::DismissUpdateBanner);
+        assert!(app.update_banner_dismissed);
+
+        // Auto-check toggle persists
+        assert!(app.config.auto_check_updates);
+        let _ = app.update(Message::ToggleAutoCheckUpdates);
+        assert!(!app.config.auto_check_updates);
+        let reloaded = AppConfig::load(&app.paths);
+        assert!(!reloaded.auto_check_updates);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

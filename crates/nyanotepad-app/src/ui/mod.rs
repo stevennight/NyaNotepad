@@ -4,7 +4,7 @@ mod sidebar;
 mod views;
 
 use crate::icons;
-use crate::state::{AppState, Message, PaneTarget, SidebarMode};
+use crate::state::{AppState, Message, PaneTarget, SidebarMode, tab_bar_scroll_id};
 use crate::theme::{self, Palette};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::mouse;
@@ -21,15 +21,19 @@ use iced::{Alignment, Background, Element, Event, Fill, Length, Rectangle, Size,
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let p = Palette::for_pref(state.config.theme);
 
-    let mut right_col = column![
-        tab_bar(state, p),
-        h_divider(p),
-        breadcrumbs_bar(state, p),
-        h_divider(p)
-    ]
-    .spacing(0)
-    .width(Fill)
-    .height(Fill);
+    let mut right_col = column![tab_bar(state, p), h_divider(p)]
+        .spacing(0)
+        .width(Fill)
+        .height(Fill);
+
+    if let Some(banner) = overlays::update_banner(state, p) {
+        right_col = right_col.push(banner);
+        right_col = right_col.push(h_divider(p));
+    }
+
+    right_col = right_col
+        .push(breadcrumbs_bar(state, p))
+        .push(h_divider(p));
 
     if state.config.show_compact_toolbar {
         right_col = right_col.push(compact_toolbar(state, p));
@@ -150,6 +154,8 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         stack![base, overlays::floating_overlay(overlays::shortcuts_modal(p))].into()
     } else if state.show_goto_line {
         stack![base, overlays::floating_overlay(overlays::goto_line_modal(state, p))].into()
+    } else if state.show_tab_switcher {
+        stack![base, overlays::tab_switcher_overlay(state, p)].into()
     } else if let Some(menu) = &state.context_menu {
         stack![base, overlays::context_menu_overlay(state, menu, p)].into()
     } else {
@@ -327,16 +333,80 @@ fn breadcrumbs_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
     .into()
 }
 
+fn truncate_tab_title(title: &str, max_units: f32) -> String {
+    let mut used = 0.0f32;
+    let mut out = String::new();
+    let mut truncated = false;
+    for ch in title.chars() {
+        let w = if ch.is_ascii() { 1.0 } else { 1.75 };
+        if used + w > max_units {
+            truncated = true;
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    if truncated {
+        while out.chars().count() > 1 && used + 1.2 > max_units {
+            if let Some(last) = out.pop() {
+                used -= if last.is_ascii() { 1.0 } else { 1.75 };
+            }
+        }
+        out.push('…');
+    }
+    out
+}
+
 fn tab_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
-    let mut tabs_row = row![].spacing(4).align_y(Alignment::Center);
+    const TAB_BAR_H: f32 = 42.0;
+    const ACCENT_H: f32 = 2.0;
+
+    let c = |active: bool| if active { p.accent } else { p.text_muted };
+
+    // NyaTerminal-style left sidebar toggle button (40px wide, full height, right hairline divider)
+    let sidebar_toggle = with_tooltip(
+        button(center(if state.show_sidebar {
+            icons::panel_left_close(16.0, p.text_muted)
+        } else {
+            icons::panel_left_open(16.0, p.text_muted)
+        }))
+        .width(Length::Fixed(40.0))
+        .height(Length::Fixed(TAB_BAR_H))
+        .padding(0)
+        .style(theme::tabbar_action_button(p, false))
+        .on_press(Message::ToggleSidebar),
+        if state.show_sidebar {
+            "收起侧边栏 (Cmd/Ctrl+B)"
+        } else {
+            "展开侧边栏 (Cmd/Ctrl+B)"
+        },
+        tooltip::Position::Bottom,
+        p,
+    );
+
+    let mut tabs_row = row![].spacing(0).height(Length::Fixed(TAB_BAR_H));
 
     for (idx, tab) in state.tabs.iter().enumerate() {
         let is_active = idx == state.active_tab;
-        let dirty_dot = if tab.dirty { "● " } else { "" };
-        let label = format!("{dirty_dot}{}", tab.title);
+        let is_hovered = state.hovered_tab == Some(idx);
+        let is_drop_target = state
+            .dragging_tab
+            .is_some_and(|from| from != idx)
+            && state.drag_over_tab == Some(idx);
         let icon_color = icons::file_type_color(tab.syntax_extension(), p.text_muted);
 
-        let accent_bar = container(Space::new().height(Length::Fixed(2.0)))
+        // Compute dynamic clamped width matching NyaTerminal's min-width: 130px; max-width: 210px
+        let units: f32 = tab
+            .title
+            .chars()
+            .map(|ch| if ch.is_ascii() { 1.0 } else { 1.75 })
+            .sum();
+        let dirty_extra = if tab.dirty { 14.0 } else { 0.0 };
+        let tab_width = (68.0 + dirty_extra + units * 7.4).clamp(134.0, 210.0);
+        let max_label_units = ((tab_width - 66.0 - dirty_extra) / 7.4).max(6.0);
+        let display_title = truncate_tab_title(&tab.title, max_label_units);
+
+        let accent_bar = container(Space::new().height(Length::Fixed(ACCENT_H)))
             .width(Fill)
             .style(theme::flat_surface(if is_active {
                 p.accent
@@ -344,77 +414,140 @@ fn tab_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
                 iced::Color::TRANSPARENT
             }));
 
-        let item = mouse_area(
-            container(
-                column![
-                    accent_bar,
-                    row![
-                        button(
-                            row![
-                                icons::file(13.0, icon_color),
-                                text(label).size(12.5).wrapping(text::Wrapping::None),
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                        )
-                        .padding([4, 8])
-                        .style(theme::tab_label_button(p, is_active))
-                        .on_press(Message::SelectTab(idx)),
-                        button(center(icons::close(11.0, p.text_muted)))
-                            .width(Length::Fixed(20.0))
-                            .height(Length::Fixed(20.0))
-                            .padding(0)
-                            .style(theme::ghost_button(p))
-                            .on_press(Message::RequestCloseTab(idx)),
-                    ]
-                    .spacing(2)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(0),
-            )
-            .style(theme::tab_container(p, is_active))
-            .padding([0, 4]),
+        let mut label_row = row![icons::file(14.0, icon_color)]
+            .spacing(7)
+            .align_y(Alignment::Center);
+
+        if tab.dirty {
+            label_row = label_row.push(text("●").size(8.5).color(p.accent));
+        }
+
+        label_row = label_row.push(
+            text(display_title)
+                .size(12.0)
+                .color(if is_active || is_hovered {
+                    p.text_primary
+                } else {
+                    p.text_muted
+                })
+                .wrapping(text::Wrapping::None),
+        );
+
+        let label_area = mouse_area(
+            container(label_row)
+                .width(Fill)
+                .height(Length::Fixed(TAB_BAR_H - ACCENT_H))
+                .padding([0, 6])
+                .align_y(Alignment::Center)
+                .clip(true),
         )
-        .on_middle_press(Message::RequestCloseTab(idx))
-        .on_right_press(Message::OpenTabContextMenu(idx));
+        .on_press(Message::TabDragStart(idx))
+        .on_release(Message::TabDragEnd);
+
+        let close_btn = button(center(icons::close(12.0, p.text_muted)))
+            .width(Length::Fixed(22.0))
+            .height(Length::Fixed(22.0))
+            .padding(0)
+            .style(theme::tab_close_button(p))
+            .on_press(Message::RequestCloseTab(idx));
+
+        let tab_body = row![label_area, close_btn]
+            .spacing(2)
+            .padding([0, 6])
+            .align_y(Alignment::Center)
+            .width(Fill)
+            .height(Length::Fixed(TAB_BAR_H - ACCENT_H));
+
+        let tab_surface = container(column![accent_bar, tab_body].spacing(0).width(Fill))
+            .style(theme::tab_container(p, is_active, is_hovered))
+            .width(Length::Fixed(tab_width))
+            .height(Length::Fixed(TAB_BAR_H));
+
+        let tab_with_border: Element<'_, Message> = if is_drop_target {
+            row![
+                container(Space::new())
+                    .width(Length::Fixed(2.0))
+                    .height(Length::Fixed(TAB_BAR_H))
+                    .style(theme::flat_surface(p.accent)),
+                tab_surface,
+                v_divider(p),
+            ]
+            .spacing(0)
+            .into()
+        } else {
+            row![tab_surface, v_divider(p)].spacing(0).into()
+        };
+
+        let item = mouse_area(tab_with_border)
+            .on_enter(if state.dragging_tab.is_some() {
+                Message::TabDragHover(idx)
+            } else {
+                Message::TabHoverChanged(Some(idx))
+            })
+            .on_exit(Message::TabHoverChanged(None))
+            .on_middle_press(Message::RequestCloseTab(idx))
+            .on_right_press(Message::OpenTabContextMenu(idx));
 
         tabs_row = tabs_row.push(item);
     }
 
-    tabs_row = tabs_row.push(with_tooltip(
-        button(center(icons::plus(14.0, p.text_muted)))
-            .width(Length::Fixed(26.0))
-            .height(Length::Fixed(26.0))
+    // Flush trailing '+' new tab button
+    let new_tab_btn = with_tooltip(
+        button(center(icons::plus(15.0, p.text_muted)))
+            .width(Length::Fixed(38.0))
+            .height(Length::Fixed(TAB_BAR_H))
             .padding(0)
-            .style(theme::ghost_button(p))
+            .style(theme::tabbar_action_button(p, false))
             .on_press(Message::NewTab),
         "新建标签页 (Cmd/Ctrl+N)",
         tooltip::Position::Bottom,
         p,
-    ));
+    );
+    tabs_row = tabs_row.push(row![new_tab_btn, v_divider(p)].spacing(0));
 
-    let tabs_scroll = scrollable(tabs_row)
-        .style(theme::custom_scrollable(p))
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new().width(3).scroller_width(3),
-        ));
+    let tabs_scroll = tab_wheel_scroll(
+        scrollable(tabs_row)
+            .id(tab_bar_scroll_id())
+            .style(theme::custom_scrollable(p))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(3).scroller_width(3),
+            ))
+            .width(Fill)
+            .height(Length::Fixed(TAB_BAR_H))
+            .into(),
+    );
 
+    // Right-side NyaTerminal-style `.tabbar-actions` with left hairline divider
     let is_md = state.active_tab().is_some_and(|t| t.is_markdown());
-    let icon_btn = |svg_el: iced::widget::Svg<'static>, active: bool, tip: &'static str, msg: Message| {
+    let flush_btn = |svg_el: iced::widget::Svg<'static>, active: bool, tip: &'static str, msg: Message| {
         let btn = button(center(svg_el))
-            .width(Length::Fixed(28.0))
-            .height(Length::Fixed(26.0))
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(TAB_BAR_H))
             .padding(0)
-            .style(theme::rail_button(p, active))
+            .style(theme::tabbar_action_button(p, active))
             .on_press(msg);
         with_tooltip(btn, tip, tooltip::Position::Bottom, p)
     };
-    let c = |active: bool| if active { p.accent } else { p.text_muted };
 
-    let mut actions = row![].spacing(4).align_y(Alignment::Center);
+    let tab_switcher_btn = with_tooltip(
+        button(center(icons::chev_down(15.0, c(state.show_tab_switcher))))
+            .width(Length::Fixed(38.0))
+            .height(Length::Fixed(TAB_BAR_H))
+            .padding(0)
+            .style(theme::tabbar_action_button(p, state.show_tab_switcher))
+            .on_press(Message::ToggleTabSwitcher),
+        "标签页列表",
+        tooltip::Position::Bottom,
+        p,
+    );
+
+    let mut actions = row![v_divider(p), tab_switcher_btn, v_divider(p)]
+        .spacing(0)
+        .align_y(Alignment::Center)
+        .height(Length::Fixed(TAB_BAR_H));
 
     if is_md || state.show_markdown_preview {
-        actions = actions.push(icon_btn(
+        actions = actions.push(flush_btn(
             icons::preview(15.0, c(state.show_markdown_preview)),
             state.show_markdown_preview,
             "Markdown 侧边实时预览",
@@ -423,31 +556,31 @@ fn tab_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
     }
 
     actions = actions
-        .push(icon_btn(
+        .push(flush_btn(
             icons::search(14.5, c(state.show_find_bar)),
             state.show_find_bar,
             "查找与替换 (Cmd/Ctrl+F)",
             Message::OpenFindBar(false),
         ))
-        .push(icon_btn(
+        .push(flush_btn(
             icons::split(15.0, c(state.split_tab.is_some())),
             state.split_tab.is_some(),
             "双栏可编辑分屏 (Cmd/Ctrl+\\)",
             Message::ToggleSplitView,
         ))
-        .push(icon_btn(
+        .push(flush_btn(
             icons::diff(15.0, c(state.diff_view.is_some())),
             state.diff_view.is_some(),
             "与磁盘原文件对比差异 (Cmd/Ctrl+D)",
             Message::CompareActiveWithDisk,
         ))
-        .push(icon_btn(
+        .push(flush_btn(
             icons::open(15.0, p.text_muted),
             false,
             "打开文件 (Cmd/Ctrl+O)",
             Message::OpenFileDialog,
         ))
-        .push(icon_btn(
+        .push(flush_btn(
             icons::save(15.0, p.text_muted),
             false,
             "保存当前文件 (Cmd/Ctrl+S)",
@@ -455,13 +588,15 @@ fn tab_bar(state: &AppState, p: Palette) -> Element<'_, Message> {
         ));
 
     container(
-        row![tabs_scroll.width(Fill), actions]
-            .spacing(10)
-            .align_y(Alignment::Center),
+        row![sidebar_toggle, v_divider(p), tabs_scroll, actions]
+            .spacing(0)
+            .align_y(Alignment::Center)
+            .width(Fill)
+            .height(Length::Fixed(TAB_BAR_H)),
     )
     .style(theme::flat_surface(p.tab_bar_bg))
-    .padding([5, 10])
     .width(Fill)
+    .height(Length::Fixed(TAB_BAR_H))
     .into()
 }
 
@@ -777,5 +912,131 @@ impl Widget<Message, Theme, iced::Renderer> for DragSplitter {
             },
             Background::Color(color),
         );
+    }
+}
+
+/// Thin wrapper around the horizontal tab strip that converts vertical mouse-wheel
+/// scrolling over the tab bar into horizontal scroll (matching NyaTerminal's `handleTabListWheel`).
+fn tab_wheel_scroll<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
+    Element::new(TabWheelScroll { content })
+}
+
+struct TabWheelScroll<'a> {
+    content: Element<'a, Message>,
+}
+
+impl<'a> Widget<Message, Theme, iced::Renderer> for TabWheelScroll<'a> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
+            && cursor.is_over(layout.bounds())
+        {
+            let (dx, dy) = match *delta {
+                mouse::ScrollDelta::Lines { x, y } => (x * 48.0, y * 48.0),
+                mouse::ScrollDelta::Pixels { x, y } => (x, y),
+            };
+            if dy.abs() > dx.abs() && dy.abs() > 0.01 {
+                shell.publish(Message::TabBarWheelScroll(-dy));
+                shell.capture_event();
+                return;
+            }
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
     }
 }

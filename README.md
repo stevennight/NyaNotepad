@@ -18,13 +18,19 @@
 
 前往 [Releases](https://github.com/stevennight/NyaNotepad/releases) 下载对应平台版本：
 
-- **macOS (Apple Silicon)**：`NyaNotepad_<version>_macos_arm64.dmg`（拖入「应用程序」即可）
+- **macOS (Apple Silicon)**：`NyaNotepad_<version>_macos_arm64.dmg`（拖入「应用程序」即可，支持软件内静默自动更新）
   > macOS 版本使用 Ad-hoc 签名（未经过 Apple 公证）。首次打开若系统提示“无法验证开发者”或“已损坏”，在终端执行一次以下命令解除隔离属性即可：
   > ```bash
   > xattr -cr /Applications/NyaNotepad.app
   > ```
-- **Windows (x64)**：`NyaNotepad_<version>_windows_x64.zip`（解压即用，支持便携模式）
-- **Linux (x64)**：`NyaNotepad_<version>_linux_x64.tar.gz`
+- **Windows (x64)**：
+  - 安装包（推荐，支持软件内一键静默自动更新）：`NyaNotepad_<version>_x64-setup.exe`
+  - 便携版（解压即用）：`NyaNotepad_<version>_windows_x64.zip`
+- **Linux (x64)**：
+  - Debian / Ubuntu 安装包：`NyaNotepad_<version>_amd64.deb`
+  - 通用压缩包：`NyaNotepad_<version>_linux_x64.tar.gz`
+
+> 内置版本更新检查（支持 `正式版 / 测试版` 双通道与启动自动检查）及 SHA-256 校验后的**自动静默更新**（更新前自动持久化 WAL 与会话，重启后无缝恢复所有未保存草稿）。
 
 ## 本地构建与运行
 

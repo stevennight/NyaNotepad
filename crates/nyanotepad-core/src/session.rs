@@ -55,6 +55,34 @@ pub enum EditorFontPreference {
     SystemSans,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Stable => "正式版",
+            Self::Beta => "测试版",
+        }
+    }
+
+    pub fn resolve_for_version(preferred: Option<Self>, current_version: &str) -> Self {
+        if let Some(channel) = preferred {
+            return channel;
+        }
+        if current_version.contains('-') {
+            Self::Beta
+        } else {
+            Self::Stable
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -86,6 +114,10 @@ pub struct AppConfig {
     pub sidebar_width: f32,
     #[serde(default)]
     pub recent_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub update_channel: Option<UpdateChannel>,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -103,6 +135,8 @@ impl Default for AppConfig {
             editor_font: EditorFontPreference::AutoMonospace,
             sidebar_width: 250.0,
             recent_files: Vec::new(),
+            update_channel: None,
+            auto_check_updates: true,
         }
     }
 }

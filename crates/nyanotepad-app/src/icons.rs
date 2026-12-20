@@ -26,6 +26,12 @@ const CHEV_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 const CHEV_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>"#;
 const FILE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>"#;
 const KEYBOARD_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.001"/><path d="M10 8h.001"/><path d="M14 8h.001"/><path d="M18 8h.001"/><path d="M8 12h.001"/><path d="M12 12h.001"/><path d="M16 12h.001"/><path d="M7 16h10"/></svg>"#;
+const PANEL_LEFT_OPEN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m14 9 3 3-3 3"/></svg>"#;
+const PANEL_LEFT_CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m16 15-3-3 3-3"/></svg>"#;
+const DOWNLOAD_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>"#;
+const EXTERNAL_LINK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>"#;
+const INFO_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"#;
+const REFRESH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>"#;
 
 pub fn files<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(FILES_SVG, size, color) }
 pub fn search<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(SEARCH_SVG, size, color) }
@@ -44,6 +50,12 @@ pub fn chev_up<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(CHEV_UP_SVG, s
 pub fn chev_down<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(CHEV_DOWN_SVG, size, color) }
 pub fn file<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(FILE_SVG, size, color) }
 pub fn keyboard<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(KEYBOARD_SVG, size, color) }
+pub fn panel_left_open<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(PANEL_LEFT_OPEN_SVG, size, color) }
+pub fn panel_left_close<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(PANEL_LEFT_CLOSE_SVG, size, color) }
+pub fn download<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(DOWNLOAD_SVG, size, color) }
+pub fn external_link<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(EXTERNAL_LINK_SVG, size, color) }
+pub fn info<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(INFO_SVG, size, color) }
+pub fn refresh<'a>(size: f32, color: Color) -> Svg<'a> { icon_svg(REFRESH_SVG, size, color) }
 
 /// Subtle language-specific accent color for tab and tree file icons.
 pub fn file_type_color(ext: &str, fallback: Color) -> Color {

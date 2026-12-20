@@ -115,6 +115,10 @@ impl DataPaths {
         self.root.join("logs")
     }
 
+    pub fn updates_dir(&self) -> PathBuf {
+        self.root.join("updates")
+    }
+
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
         std::fs::create_dir_all(self.sessions_dir())?;

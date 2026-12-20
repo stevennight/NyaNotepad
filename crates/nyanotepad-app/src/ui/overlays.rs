@@ -6,12 +6,13 @@ use crate::state::{
 };
 use crate::theme::{self, Palette};
 use crate::ui::{h_divider, results_widget, with_tooltip};
+use crate::updater::{self, UpdateCheckResult};
 use iced::widget::{
     Space, button, center, column, container, mouse_area, opaque, row, scrollable, stack, text,
     text_input, tooltip,
 };
 use iced::{Alignment, Element, Fill, Font, Length};
-use nyanotepad_core::session::{EditorFontPreference, ThemePreference};
+use nyanotepad_core::session::{EditorFontPreference, ThemePreference, UpdateChannel};
 
 /// Centered modal overlay with click-outside backdrop dismissal and opaque dialog card.
 pub fn floating_overlay<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
@@ -24,6 +25,96 @@ pub fn floating_overlay<'a>(content: Element<'a, Message>) -> Element<'a, Messag
     .on_press(Message::DismissOverlays);
 
     stack![backdrop, center(opaque(content)).padding(32)].into()
+}
+
+pub fn update_banner(state: &AppState, p: Palette) -> Option<Element<'_, Message>> {
+    if state.update_banner_dismissed {
+        return None;
+    }
+    let Some(UpdateCheckResult::Available {
+        current_version,
+        latest_version,
+        channel,
+        release_url,
+        can_auto_update,
+        ..
+    }) = &state.update_check_result
+    else {
+        return None;
+    };
+
+    let action_btn: Element<'_, Message> = if *can_auto_update {
+        let label = if state.update_install_busy {
+            "正在下载并校验…"
+        } else {
+            "下载并静默更新"
+        };
+        let mut btn = button(
+            row![
+                icons::download(13.5, p.accent),
+                text(label).size(11.5).color(p.accent),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 11])
+        .style(theme::pill_toggle(p, true));
+        if !state.update_install_busy {
+            btn = btn.on_press(Message::DownloadAndInstallUpdate);
+        }
+        btn.into()
+    } else {
+        button(
+            row![
+                icons::external_link(13.5, p.accent),
+                text("打开 Release").size(11.5).color(p.accent),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 11])
+        .style(theme::pill_toggle(p, true))
+        .on_press(Message::OpenUpdateReleaseUrl(release_url.clone()))
+        .into()
+    };
+
+    let banner = container(
+        row![
+            icons::info(16.0, p.accent),
+            column![
+                text(format!("发现 NyaNotepad v{latest_version}"))
+                    .size(12.5)
+                    .color(p.text_primary),
+                text(format!(
+                    "当前版本 v{current_version} · {}通道{}",
+                    channel.display_name(),
+                    if *can_auto_update {
+                        " · 更新前将自动保护所有未保存草稿"
+                    } else {
+                        ""
+                    }
+                ))
+                .size(10.5)
+                .color(p.text_muted),
+            ]
+            .spacing(2),
+            Space::new().width(Fill),
+            action_btn,
+            button(center(icons::close(13.0, p.text_muted)))
+                .width(Length::Fixed(24.0))
+                .height(Length::Fixed(24.0))
+                .padding(0)
+                .style(theme::ghost_button(p))
+                .on_press(Message::DismissUpdateBanner),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .style(theme::update_banner_surface(p))
+    .padding([7, 14])
+    .width(Fill);
+
+    Some(banner.into())
 }
 
 pub fn external_change_banner(p: Palette) -> Element<'static, Message> {
@@ -425,18 +516,7 @@ pub fn settings_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
         );
     }
 
-    container(
-        column![
-            row![
-                text("NyaNotepad 设置").size(15).color(p.accent),
-                Space::new().width(Fill),
-                button(text("关闭 (Esc)").size(12).color(p.text_muted))
-                    .padding([3, 8])
-                    .style(theme::ghost_button(p))
-                    .on_press(Message::ToggleSettings),
-            ]
-            .align_y(Alignment::Center),
-            h_divider(p),
+    let settings_body = column![
             row![
                 text("界面主题").size(13).color(p.text_primary),
                 Space::new().width(Fill),
@@ -553,13 +633,218 @@ pub fn settings_panel(state: &AppState, p: Palette) -> Element<'_, Message> {
             .style(theme::surface(p.editor_bg, p.border, 1.0))
             .padding(12)
             .width(Fill),
+            update_settings_section(state, p),
+        ]
+        .spacing(11)
+        .padding(iced::Padding {
+            top: 0.0,
+            right: 6.0,
+            bottom: 0.0,
+            left: 0.0,
+        });
+
+    container(
+        column![
+            row![
+                text("NyaNotepad 设置").size(15).color(p.accent),
+                Space::new().width(Fill),
+                button(text("关闭 (Esc)").size(12).color(p.text_muted))
+                    .padding([3, 8])
+                    .style(theme::ghost_button(p))
+                    .on_press(Message::ToggleSettings),
+            ]
+            .align_y(Alignment::Center),
+            h_divider(p),
+            scrollable(settings_body)
+                .style(theme::custom_scrollable(p))
+                .height(Length::Shrink)
+                .width(Fill),
         ]
         .spacing(11),
     )
     .style(theme::card(p.panel_bg, p.border))
     .padding(20)
-    .width(Length::Fixed(620.0))
+    .width(Length::Fixed(640.0))
+    .max_height(680.0)
     .into()
+}
+
+fn update_settings_section(state: &AppState, p: Palette) -> Element<'_, Message> {
+    let channel = state.effective_update_channel();
+    let current_ver = updater::app_version();
+    let support_reason = updater::automatic_update_support_reason(current_ver, state.paths.is_portable);
+
+    let mut check_btn = button(
+        row![
+            icons::refresh(13.0, p.accent),
+            text(if state.update_check_busy {
+                "正在检查…"
+            } else {
+                "立即检查更新"
+            })
+            .size(11.5)
+            .color(p.accent),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 10])
+    .style(theme::pill_toggle(p, true));
+    if !state.update_check_busy && !state.update_install_busy {
+        check_btn = check_btn.on_press(Message::CheckForUpdates { manual: true });
+    }
+
+    let mut col = column![
+        row![
+            text(format!("软件更新与自动静默更新（当前 v{current_ver}）"))
+                .size(12)
+                .color(p.accent),
+            Space::new().width(Fill),
+            check_btn,
+        ]
+        .align_y(Alignment::Center),
+        row![
+            text("更新通道").size(12).color(p.text_primary),
+            Space::new().width(Fill),
+            button(text("正式版 (Stable)").size(11.5))
+                .padding([3, 9])
+                .style(theme::pill_toggle(p, channel == UpdateChannel::Stable))
+                .on_press(Message::SetUpdateChannel(UpdateChannel::Stable)),
+            button(text("测试版 (Beta)").size(11.5))
+                .padding([3, 9])
+                .style(theme::pill_toggle(p, channel == UpdateChannel::Beta))
+                .on_press(Message::SetUpdateChannel(UpdateChannel::Beta)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        row![
+            text("启动时自动检查更新").size(12).color(p.text_primary),
+            Space::new().width(Fill),
+            button(
+                text(if state.config.auto_check_updates {
+                    "已开启"
+                } else {
+                    "已关闭"
+                })
+                .size(11.5)
+            )
+            .padding([3, 9])
+            .style(theme::pill_toggle(p, state.config.auto_check_updates))
+            .on_press(Message::ToggleAutoCheckUpdates),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(8);
+
+    if let Some(reason) = support_reason {
+        col = col.push(
+            text(reason.description())
+                .size(11)
+                .color(p.text_muted),
+        );
+    } else {
+        col = col.push(
+            text("当前为安装包安装版本，支持 SHA-256 校验后的后台下载与静默自动更新。")
+                .size(11)
+                .color(p.text_muted),
+        );
+    }
+
+    if let Some(err) = &state.update_error {
+        col = col.push(text(format!("更新提示：{err}")).size(11.5).color(p.warning_border));
+    } else if let Some(res) = &state.update_check_result {
+        match res {
+            UpdateCheckResult::UpToDate {
+                current_version,
+                channel,
+                ..
+            } => {
+                col = col.push(
+                    text(format!(
+                        "当前已是{}通道最新版本 v{current_version} ✓",
+                        channel.display_name()
+                    ))
+                    .size(11.5)
+                    .color(p.accent),
+                );
+            }
+            UpdateCheckResult::Available {
+                latest_version,
+                release_name,
+                release_notes,
+                release_url,
+                can_auto_update,
+                ..
+            } => {
+                let mut action_row = row![
+                    text(format!("发现新版本：{release_name} (v{latest_version})"))
+                        .size(12)
+                        .color(p.text_primary),
+                    Space::new().width(Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                if *can_auto_update {
+                    let mut install_btn = button(
+                        row![
+                            icons::download(13.0, p.accent),
+                            text(if state.update_install_busy {
+                                "正在下载更新…"
+                            } else {
+                                "下载并静默更新"
+                            })
+                            .size(11.5)
+                            .color(p.accent),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 10])
+                    .style(theme::pill_toggle(p, true));
+                    if !state.update_install_busy {
+                        install_btn = install_btn.on_press(Message::DownloadAndInstallUpdate);
+                    }
+                    action_row = action_row.push(install_btn);
+                }
+
+                action_row = action_row.push(
+                    button(
+                        row![
+                            icons::external_link(12.5, p.text_muted),
+                            text("Release 页面").size(11.5).color(p.text_muted),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 9])
+                    .style(theme::ghost_button(p))
+                    .on_press(Message::OpenUpdateReleaseUrl(release_url.clone())),
+                );
+
+                col = col.push(action_row);
+
+                if !release_notes.is_empty() {
+                    let preview: String = release_notes
+                        .lines()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    col = col.push(
+                        text(preview)
+                            .size(11)
+                            .color(p.text_muted),
+                    );
+                }
+            }
+        }
+    }
+
+    container(col)
+        .style(theme::surface(p.editor_bg, p.border, 1.0))
+        .padding(12)
+        .width(Fill)
+        .into()
 }
 
 /// 2-column scannable Keyboard Shortcuts cheat-sheet modal (`Cmd/Ctrl+?`).
@@ -784,6 +1069,7 @@ pub fn context_menu_overlay<'a>(
         .into(),
         ContextMenuKind::Tab { idx } => {
             let has_path = state.tabs.get(idx).and_then(|t| t.doc.path()).is_some();
+            let tab_count = state.tabs.len();
             let mut col = column![
                 menu_item("关闭当前标签", "Cmd/Ctrl+W", Message::RequestCloseTab(idx)),
                 menu_item("关闭其他已保存标签", "", Message::CloseOtherTabs(idx)),
@@ -793,6 +1079,23 @@ pub fn context_menu_overlay<'a>(
                 menu_item("恢复刚关闭的标签", "Cmd/Ctrl+Shift+T", Message::ReopenClosedTab),
             ]
             .spacing(2);
+            if tab_count > 1 {
+                col = col.push(h_divider(p));
+                if idx > 0 {
+                    col = col.push(menu_item(
+                        "向左移动标签",
+                        "",
+                        Message::MoveTab(idx, idx - 1),
+                    ));
+                }
+                if idx + 1 < tab_count {
+                    col = col.push(menu_item(
+                        "向右移动标签",
+                        "",
+                        Message::MoveTab(idx, idx + 1),
+                    ));
+                }
+            }
             if has_path {
                 col = col
                     .push(h_divider(p))
@@ -821,6 +1124,150 @@ pub fn context_menu_overlay<'a>(
             right: 0.0,
             bottom: 0.0,
         })
+        .width(Fill)
+        .height(Fill);
+
+    stack![dismiss_layer, positioned].into()
+}
+
+/// NyaTerminal-style floating tab switcher dropdown anchored beneath the right side of the tab bar.
+pub fn tab_switcher_overlay<'a>(state: &'a AppState, p: Palette) -> Element<'a, Message> {
+    let mut list = column![].spacing(4).width(Fill);
+
+    if state.tabs.is_empty() {
+        list = list.push(
+            container(text("暂无打开的标签页").size(12).color(p.text_muted))
+                .padding([16, 14])
+                .center_x(Fill),
+        );
+    } else {
+        for (idx, tab) in state.tabs.iter().enumerate() {
+            let is_active = idx == state.active_tab;
+            let icon_color = icons::file_type_color(tab.syntax_extension(), p.text_muted);
+            let title_text = if tab.dirty {
+                format!("● {}", tab.title)
+            } else {
+                tab.title.clone()
+            };
+            let subtitle_text = if let Some(path) = tab.doc.path() {
+                path.display().to_string()
+            } else {
+                format!(
+                    "未保存草稿 · {} · {}",
+                    tab.doc.encoding().name(),
+                    tab.doc.line_ending().name()
+                )
+            };
+
+            let select_btn = button(
+                row![
+                    icons::file(15.0, icon_color),
+                    column![
+                        text(title_text)
+                            .size(12.5)
+                            .color(if is_active { p.accent } else { p.text_primary })
+                            .wrapping(text::Wrapping::None),
+                        text(subtitle_text)
+                            .size(10.5)
+                            .color(p.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Fill),
+            )
+            .width(Fill)
+            .padding([7, 8])
+            .style(theme::ghost_button(p))
+            .on_press(Message::SelectTabFromSwitcher(idx));
+
+            let split_btn = with_tooltip(
+                button(center(icons::split(13.5, p.text_muted)))
+                    .width(Length::Fixed(30.0))
+                    .height(Length::Fixed(30.0))
+                    .padding(0)
+                    .style(theme::ghost_button(p))
+                    .on_press(Message::OpenTabInSplit(idx)),
+                "在分屏中打开",
+                tooltip::Position::Left,
+                p,
+            );
+
+            let close_btn = with_tooltip(
+                button(center(icons::close(13.5, p.text_muted)))
+                    .width(Length::Fixed(30.0))
+                    .height(Length::Fixed(30.0))
+                    .padding(0)
+                    .style(theme::tab_close_button(p))
+                    .on_press(Message::RequestCloseTab(idx)),
+                "关闭标签页",
+                tooltip::Position::Left,
+                p,
+            );
+
+            let item_row = container(
+                row![select_btn, split_btn, close_btn]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .width(Fill),
+            )
+            .style(theme::tab_switcher_row(p, is_active))
+            .padding([4, 6])
+            .width(Fill);
+
+            list = list.push(item_row);
+        }
+    }
+
+    let header = row![
+        text(format!("打开的标签页 ({})", state.tabs.len()))
+            .size(11.5)
+            .color(p.text_muted),
+        Space::new().width(Fill),
+        button(
+            row![icons::plus(12.0, p.accent), text("新建").size(11.5).color(p.accent)]
+                .spacing(4)
+                .align_y(Alignment::Center)
+        )
+        .padding([3, 8])
+        .style(theme::ghost_button(p))
+        .on_press(Message::NewTab),
+    ]
+    .align_y(Alignment::Center)
+    .width(Fill);
+
+    let card = container(
+        column![
+            container(header).padding([8, 12]),
+            h_divider(p),
+            scrollable(container(list).padding(8).width(Fill))
+                .style(theme::custom_scrollable(p))
+                .height(Length::Shrink)
+                .width(Fill),
+        ]
+        .spacing(0)
+        .max_width(380.0),
+    )
+    .style(theme::tab_switcher_card(p))
+    .width(Length::Fixed(360.0))
+    .max_height(420.0);
+
+    let dismiss_layer = mouse_area(container(Space::new()).width(Fill).height(Fill))
+        .on_press(Message::ToggleTabSwitcher)
+        .on_right_press(Message::ToggleTabSwitcher);
+
+    let positioned = container(opaque(card))
+        .padding(iced::Padding {
+            top: 48.0,
+            left: 0.0,
+            right: 16.0,
+            bottom: 0.0,
+        })
+        .align_x(Alignment::End)
+        .align_y(Alignment::Start)
         .width(Fill)
         .height(Fill);
 
