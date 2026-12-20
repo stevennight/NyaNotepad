@@ -253,7 +253,9 @@ impl<'a> SearchResultsList<'a> {
     }
 
     fn vbar_thumb(&self, vbar: Rectangle, scroll_y: f32) -> Rectangle {
-        let total_h = (self.matches.len() as f32 * ROW_H).max(vbar.height);
+        let total_h = (self.matches.len() as f32 * ROW_H)
+            .max(vbar.height)
+            .max(1.0);
         let ratio = (vbar.height / total_h).clamp(0.08, 1.0);
         let thumb_h = (vbar.height * ratio).max(24.0).min(vbar.height);
         let max_s = max_scroll_y(self.matches.len(), vbar.height).max(1.0);

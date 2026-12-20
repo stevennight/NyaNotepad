@@ -457,7 +457,9 @@ impl<'a, Message> VirtualCodeEditor<'a, Message> {
         let thumb_h = if !need_vbar {
             0.0
         } else {
-            ((visible_rows / total_lines) as f32 * track_h).clamp(28.0, track_h)
+            ((visible_rows / total_lines) as f32 * track_h)
+                .max(28.0)
+                .min(track_h)
         };
         let scroll_frac = if max_scroll > 0.0 {
             (self.pane.scroll_y_lines / max_scroll).clamp(0.0, 1.0) as f32
@@ -474,7 +476,7 @@ impl<'a, Message> VirtualCodeEditor<'a, Message> {
         let hthumb = if need_hbar {
             let track_w = (hbar.width - 8.0).max(1.0);
             let total_w = (max_line_width + 80.0).max(text_w);
-            let thumb_w = ((text_w / total_w) * track_w).clamp(32.0, track_w);
+            let thumb_w = ((text_w / total_w) * track_w).max(32.0).min(track_w);
             let max_sx = (total_w - text_w).max(1.0);
             let frac = (self.pane.scroll_x_px / max_sx).clamp(0.0, 1.0);
             let thumb_x = hbar.x + 4.0 + frac * (track_w - thumb_w).max(0.0);
@@ -2282,5 +2284,45 @@ mod tests {
         assert_eq!(max_scroll_lines(5, 20), 0.0);
         assert_eq!(max_scroll_lines(20, 20), 0.0);
         assert!(max_scroll_lines(200, 20) > 180.0);
+    }
+
+    #[test]
+    fn compute_rects_handles_minimized_zero_and_tiny_bounds_without_panicking() {
+        let mut doc = Document::new_untitled();
+        let mut text = String::new();
+        for i in 1..=200 {
+            text.push_str(&format!("line {i:03} with some long horizontal content for hbar\n"));
+        }
+        doc.apply_text_edit(0, 0, &text, 0, None).unwrap();
+
+        let pane = EditorPaneState::default();
+        let palette = Palette::for_pref(ThemePreference::Dark);
+        let editor = VirtualCodeEditor::new(
+            "test-doc",
+            &doc,
+            &pane,
+            "txt",
+            palette,
+            ThemePreference::Dark,
+            14.0,
+            EditorFontPreference::AutoMonospace,
+            4,
+            false,
+            &[],
+            None,
+            true,
+            false,
+            |_cmd| (),
+        );
+
+        for (w, h) in [(0.0, 0.0), (1.0, 1.0), (10.0, 10.0), (80.0, 20.0), (800.0, 600.0)] {
+            let rects = editor.compute_rects(Rectangle::new(Point::ORIGIN, Size::new(w, h)), 2000.0);
+            assert!(rects.vthumb.height.is_finite() && rects.vthumb.height >= 0.0);
+            assert!(rects.hthumb.width.is_finite() && rects.hthumb.width >= 0.0);
+            assert!(rects.vthumb.height <= rects.vbar.height);
+            if rects.need_hbar {
+                assert!(rects.hthumb.width <= rects.hbar.width);
+            }
+        }
     }
 }
