@@ -62,8 +62,8 @@ Section: editors
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
-Maintainer: stevennight <https://github.com/stevennight/NyaNotepad>
-Homepage: https://github.com/stevennight/NyaNotepad
+Maintainer: stevennight <https://github.com/NyaToriStudio/NyaNotepad>
+Homepage: https://github.com/NyaToriStudio/NyaNotepad
 Description: Lightweight cross-platform text editor for huge files
  NyaNotepad is a native Rust (Iced) desktop text editor designed for
  instant opening of multi-hundred-MB and GB files with bounded memory,

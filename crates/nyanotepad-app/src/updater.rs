@@ -22,7 +22,7 @@ pub fn app_version() -> &'static str {
 }
 
 pub fn update_repository() -> &'static str {
-    option_env!("NYANOTEPAD_UPDATE_REPOSITORY").unwrap_or("stevennight/NyaNotepad")
+    option_env!("NYANOTEPAD_UPDATE_REPOSITORY").unwrap_or("NyaToriStudio/NyaNotepad")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1508,7 +1508,7 @@ mod tests {
         GitHubReleaseAsset {
             name: name.to_string(),
             browser_download_url: format!(
-                "https://github.com/stevennight/NyaNotepad/releases/download/{tag}/{name}"
+                "https://github.com/NyaToriStudio/NyaNotepad/releases/download/{tag}/{name}"
             ),
             size: 42,
         }
@@ -1521,7 +1521,7 @@ mod tests {
             body: Some("Release notes".to_string()),
             published_at: Some("2026-12-20T00:00:00Z".to_string()),
             html_url: Some(format!(
-                "https://github.com/stevennight/NyaNotepad/releases/tag/{tag_name}"
+                "https://github.com/NyaToriStudio/NyaNotepad/releases/tag/{tag_name}"
             )),
             draft,
             prerelease,
@@ -1586,7 +1586,7 @@ mod tests {
     fn classifies_available_and_up_to_date_correctly() {
         let r = release("v0.2.0", false, false);
         assert!(matches!(
-            classify_update("0.1.2", "stevennight/NyaNotepad", &r, UpdateChannel::Stable, None)
+            classify_update("0.1.2", "NyaToriStudio/NyaNotepad", &r, UpdateChannel::Stable, None)
                 .unwrap(),
             UpdateCheckResult::Available { latest_version, can_auto_update: true, .. }
                 if latest_version == "0.2.0"
@@ -1594,7 +1594,7 @@ mod tests {
         assert!(matches!(
             classify_update(
                 "0.2.0",
-                "stevennight/NyaNotepad",
+                "NyaToriStudio/NyaNotepad",
                 &r,
                 UpdateChannel::Stable,
                 None
@@ -1605,7 +1605,7 @@ mod tests {
         assert!(matches!(
             classify_update(
                 "0.1.2",
-                "stevennight/NyaNotepad",
+                "NyaToriStudio/NyaNotepad",
                 &r,
                 UpdateChannel::Stable,
                 Some(UpdateSupportReason::PortableMode),
@@ -1618,24 +1618,24 @@ mod tests {
     #[test]
     fn validates_web_redirect_and_repository_shapes() {
         let ok = release_from_web_url(
-            "stevennight/NyaNotepad",
-            "https://github.com/stevennight/NyaNotepad/releases/tag/v0.2.0",
+            "NyaToriStudio/NyaNotepad",
+            "https://github.com/NyaToriStudio/NyaNotepad/releases/tag/v0.2.0",
         )
         .unwrap();
         assert_eq!(ok.tag_name, "v0.2.0");
 
         assert!(release_from_web_url(
-            "stevennight/NyaNotepad",
-            "https://evil.example/stevennight/NyaNotepad/releases/tag/v0.2.0",
+            "NyaToriStudio/NyaNotepad",
+            "https://evil.example/NyaToriStudio/NyaNotepad/releases/tag/v0.2.0",
         )
         .is_err());
         assert!(release_from_web_url(
-            "stevennight/NyaNotepad",
+            "NyaToriStudio/NyaNotepad",
             "https://github.com/other/NyaNotepad/releases/tag/v0.2.0",
         )
         .is_err());
-        assert!(validate_repository("stevennight/NyaNotepad").is_ok());
-        assert!(validate_repository("https://github.com/stevennight/NyaNotepad").is_err());
+        assert!(validate_repository("NyaToriStudio/NyaNotepad").is_ok());
+        assert!(validate_repository("https://github.com/NyaToriStudio/NyaNotepad").is_err());
     }
 
     #[test]

@@ -4558,7 +4558,7 @@ mod tests {
                 release_name: "NyaNotepad v0.2.0".into(),
                 release_notes: "New tabs & silent auto-update".into(),
                 published_at: "2026-12-20T00:00:00Z".into(),
-                release_url: "https://github.com/stevennight/NyaNotepad/releases/tag/v0.2.0".into(),
+                release_url: "https://github.com/NyaToriStudio/NyaNotepad/releases/tag/v0.2.0".into(),
                 can_auto_update: true,
                 support_reason: None,
             }),

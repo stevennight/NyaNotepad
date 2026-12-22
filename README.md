@@ -16,7 +16,7 @@
 
 ## 下载与安装
 
-前往 [Releases](https://github.com/stevennight/NyaNotepad/releases) 下载对应平台版本：
+前往 [Releases](https://github.com/NyaToriStudio/NyaNotepad/releases) 下载对应平台版本：
 
 - **macOS (Apple Silicon)**：`NyaNotepad_<version>_macos_arm64.dmg`（拖入「应用程序」即可，支持软件内静默自动更新）
   > macOS 版本使用 Ad-hoc 签名（未经过 Apple 公证）。首次打开若系统提示“无法验证开发者”或“已损坏”，在终端执行一次以下命令解除隔离属性即可：
